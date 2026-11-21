@@ -119,12 +119,13 @@ def pair_historic(
     flow: xr.DataArray,
     obs: xr.DataArray,
     evaluation: StreamflowEvaluationConfig,
-) -> tuple[pd.DataFrame, pd.Series, str]:
+) -> tuple[pd.DataFrame, pd.Series, str, pd.Series]:
     """Simulation and observations on the simulation's time axis.
 
     Returns the ``(time, member)`` frame, the observed series reindexed to it
-    (NaN where there is no observation) and the flow units. ``start_time`` and
-    ``end_time`` of the evaluation config limit the period.
+    (NaN where there is no observation), the flow units, and the full observed
+    record in the same units for the climatology benchmark. ``start_time`` and
+    ``end_time`` of the evaluation config limit the scored period only.
     """
     template = flow.isel(member=0, drop=True)
     template, obs = _maybe_convert_units(template, obs)
@@ -134,8 +135,10 @@ def pair_historic(
     start = pd.Timestamp(evaluation.start_time) if evaluation.start_time else None
     end = pd.Timestamp(evaluation.end_time) if evaluation.end_time else None
     frame = frame.loc[start:end]
-    observed = obs.to_series().reindex(frame.index)
-    return frame, observed, str(template.attrs.get("units", "m3 s-1"))
+    record = obs.to_series()
+    record.index = pd.DatetimeIndex(record.index)
+    observed = record.reindex(frame.index)
+    return frame, observed, str(template.attrs.get("units", "m3 s-1")), record
 
 
 def load_weight_updates(run_dir: str | Path) -> WeightUpdates | None:

@@ -310,3 +310,100 @@ def test_run_simulation_without_open_output_waits_outside_the_netcdf_lock(
     assert dataset.closed is True
     assert simulation.local_attributes is None
     assert simulation.backup == {}
+
+
+def _staging_simulation(root: Path, status: str):
+    stdout = (
+        "FORTRAN STOP: finished simulation successfully.\n"
+        if status == "Success"
+        else "SUMMA failed\n"
+    )
+
+    class Simulation:
+        def __init__(self, _executable: str, _filemanager: str) -> None:
+            self.config_path = root / ".pysumma"
+            self.stdout = ""
+            self.stderr = ""
+            self.status = None
+
+        def run(self, run_suffix: str = "pysumma_run", **_kwargs: object) -> None:
+            # Mirror pysumma's ``_write_configuration``.
+            self.config_path = self.config_path / run_suffix
+            self.config_path.mkdir(parents=True, exist_ok=True)
+            for name in ("fileManager.txt", "attributes.nc", "TBL_GENPARM.TBL"):
+                (self.config_path / name).write_text("x", encoding="utf-8")
+            self.stdout = stdout
+            self.status = status
+
+    return Simulation
+
+
+@pytest.mark.parametrize("cleanup", [True, False])
+def test_run_simulation_removes_staged_config_only_when_asked(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cleanup: bool
+) -> None:
+    other = tmp_path / ".pysumma" / "other_run"
+    other.mkdir(parents=True)
+    monkeypatch.setattr(
+        "snowda.adapters.pysumma._require_pysumma",
+        lambda: SimpleNamespace(Simulation=_staging_simulation(tmp_path, "Success")),
+    )
+    run_simulation(
+        "summa.exe",
+        "fileManager.txt",
+        run_suffix="esp_trace",
+        log_stdout=False,
+        cleanup_staged_config=cleanup,
+    )
+    staged = tmp_path / ".pysumma" / "esp_trace"
+    assert staged.exists() is (not cleanup)
+    # The shared root and other runs' staging are never touched.
+    assert other.is_dir()
+
+
+def test_run_simulation_keeps_staged_config_when_summa_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(
+        "snowda.adapters.pysumma._require_pysumma",
+        lambda: SimpleNamespace(Simulation=_staging_simulation(tmp_path, "Error")),
+    )
+    with pytest.raises(RuntimeError):
+        run_simulation(
+            "summa.exe",
+            "fileManager.txt",
+            run_suffix="esp_trace",
+            log_stdout=False,
+            cleanup_staged_config=True,
+        )
+    assert (tmp_path / ".pysumma" / "esp_trace" / "fileManager.txt").exists()
+
+
+def test_run_simulation_never_removes_unstaged_root(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    root = tmp_path / ".pysumma"
+    root.mkdir()
+
+    class Simulation:
+        def __init__(self, _executable: str, _filemanager: str) -> None:
+            self.config_path = root
+            self.stdout = "FORTRAN STOP: finished simulation successfully.\n"
+            self.stderr = ""
+            self.status = "Success"
+
+        def run(self, **_kwargs: object) -> None:
+            pass
+
+    monkeypatch.setattr(
+        "snowda.adapters.pysumma._require_pysumma",
+        lambda: SimpleNamespace(Simulation=Simulation),
+    )
+    run_simulation(
+        "summa.exe",
+        "fileManager.txt",
+        write_config=False,
+        log_stdout=False,
+        cleanup_staged_config=True,
+    )
+    assert root.is_dir()

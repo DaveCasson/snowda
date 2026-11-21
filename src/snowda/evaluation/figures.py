@@ -133,7 +133,8 @@ def plot_water_year(
     if scores is not None and not scores.empty:
         rows = scores[(scores["water_year"] == water_year) & (scores["window"] == WINDOW_SEASON)]
         parts = [
-            f"{row.estimate}: KGE {row.kge:.2f}, CRPS {row.crps:.1f}, "
+            f"{row.estimate}: KGE {row.kge:.2f}, skill vs clim {row.mse_skill:+.2f}, "
+            f"CRPS {row.crps:.1f}, "
             f"volume {round(row.volume_error_pct) + 0.0:+.0f} %"
             for row in rows.itertuples()
         ]
@@ -153,12 +154,13 @@ def plot_water_year(
 def plot_scores_by_water_year(scores: pd.DataFrame, units: str = "m3 s-1") -> Figure:
     """Season KGE, CRPSS and volume error for each water year and estimate."""
     panels = (
-        ("kge", "KGE"),
         ("crpss", "CRPSS vs climatology"),
+        ("mse_skill", "Squared-error skill\nvs climatology"),
+        ("anomaly_correlation", "Anomaly correlation"),
         ("volume_error_pct", "Volume error (%)"),
         ("peak_timing_error_days", "Peak timing error (days)"),
     )
-    fig, axes = _new_figure(len(panels), (12, 10), sharex=True)
+    fig, axes = _new_figure(len(panels), (12, 12), sharex=True)
     season = scores[scores["window"] == WINDOW_SEASON]
     estimates = list(dict.fromkeys(season["estimate"]))
     width = 0.8 / max(len(estimates), 1)

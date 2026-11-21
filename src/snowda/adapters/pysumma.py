@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -410,6 +411,30 @@ def _raise_summa_failure(simulation: Any, run_suffix: str | None) -> None:
     raise RuntimeError(f"SUMMA run failed ({label}).\n{detail}")
 
 
+def _remove_staged_config(simulation: Any, staging_root: Any) -> None:
+    """Delete the settings tree pysumma staged for this run.
+
+    ``_write_configuration`` copies the file manager, decisions, forcing
+    list, parameter files, attribute and state NetCDFs and the lookup tables
+    into ``<staging_root>/<run_suffix>``. Runs with a unique suffix (ESP
+    traces) would otherwise leave about 13 files each behind. Only that
+    run's subdirectory is removed: ``staging_root`` itself (``.pysumma``)
+    is shared by concurrent runs.
+    """
+    if staging_root is None:
+        return
+    staged = getattr(simulation, "config_path", None)
+    if staged is None:
+        return
+    staged_path = Path(staged)
+    root_path = Path(staging_root)
+    if staged_path == root_path or not _path_is_within(str(staged_path), str(root_path)):
+        return
+    if not staged_path.is_dir():
+        return
+    shutil.rmtree(staged_path, ignore_errors=True)
+
+
 def run_simulation(
     summa_exe: str,
     file_manager: str,
@@ -426,6 +451,7 @@ def run_simulation(
     sim_config: Dict[str, Any] | None = None,
     write_configuration_name: str | None = None,
     open_output: bool = True,
+    cleanup_staged_config: bool = False,
 ) -> Any:
     """Run a single SUMMA simulation via pysumma.
 
@@ -434,11 +460,17 @@ def run_simulation(
     write staged settings. The wait does not. Worker threads use that path.
     ``Simulation.monitor`` opens every output file, and overlapping opens
     segfault the process.
+
+    ``cleanup_staged_config`` true deletes the ``.pysumma/<run_suffix>``
+    settings copy after a successful run. A failed run keeps it so the
+    staged inputs can be inspected.
     """
     ps = _require_pysumma()
+    staging_root: list[Any] = [None]
 
     def _launch() -> Any:
         sim = ps.Simulation(summa_exe, file_manager)
+        staging_root[0] = getattr(sim, "config_path", None)
         if sim_config:
             sim.apply_config(sim_config)
             _refresh_staged_inputs(sim, sim_config)
@@ -485,4 +517,6 @@ def run_simulation(
         log.info("SUMMA stdout: %s", sim.stdout)
     if getattr(sim, "status", None) != "Success":
         _raise_summa_failure(sim, run_suffix)
+    if cleanup_staged_config:
+        _remove_staged_config(sim, staging_root[0])
     return sim

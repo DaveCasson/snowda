@@ -111,7 +111,9 @@ def _evaluate_historic(
 ) -> tuple[Any, list[str]]:
     evaluation = cfg.evaluation
     flow = load_historic_flow(run_dir, evaluation)
-    frame, observed, units = pair_historic(flow, load_observations(evaluation), evaluation)
+    frame, observed, units, record = pair_historic(
+        flow, load_observations(evaluation), evaluation
+    )
     weights = None
     if updates is not None and frame.shape[1] > 1:
         weights = filter_weight_timeline(
@@ -120,7 +122,9 @@ def _evaluate_historic(
             resampled=updates.resampled.to_numpy(),
             season_start_month=cfg.season_start_month,
         )
-    result = evaluate_historic(frame, observed, evaluation, weights=weights, units=units)
+    result = evaluate_historic(
+        frame, observed, evaluation, weights=weights, units=units, climatology_obs=record
+    )
     out_dir.mkdir(parents=True, exist_ok=True)
     result.by_water_year.to_csv(out_dir / "scores_by_water_year.csv", index=False)
     _write_json(out_dir / "summary.json", result.summary)

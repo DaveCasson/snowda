@@ -168,11 +168,13 @@ def test_water_year_and_season_windows():
 
 
 def test_climatology_reference_leaves_out_the_verifying_year():
-    times = pd.date_range("2000-10-01", "2003-09-30", freq="D")
-    obs = pd.Series(np.asarray(water_year_of(times, 10), dtype=float), index=times)
-    reference = climatology_reference(obs, times, water_year_of(times, 10))
+    record = pd.date_range("1999-10-01", "2004-09-30", freq="D")
+    obs = pd.Series(np.asarray(water_year_of(record, 10), dtype=float), index=record)
+    times = pd.date_range("2001-10-01", "2002-09-30", freq="D")
+    reference = climatology_reference(obs, times, water_year_of(times, 10), 10)
     row = reference[times.get_loc(pd.Timestamp("2002-06-01"))]
-    assert sorted(row[np.isfinite(row)]) == [2001.0, 2003.0]
+    # The whole record is the reference, not just the simulated years.
+    assert sorted(row[np.isfinite(row)]) == [2000.0, 2001.0, 2003.0, 2004.0]
 
 
 # ---- synthetic run directories ----------------------------------------------
@@ -585,3 +587,87 @@ def test_likelihood_weighted_forecasts_use_their_weights(tmp_path: Path):
         by_issue["volume_mean"] / by_issue["volume_obs"], 0.02 * 0.9 + 0.03 + 0.95 * 1.1
     )
     assert (run_dir / "evaluation" / "historic" / "figures" / "wy_2002.png").is_file()
+
+
+def _copy_on_write():
+    """Pandas copy-on-write, the default from pandas 3: ``to_numpy`` may be read-only."""
+    try:
+        return pd.option_context("mode.copy_on_write", True)
+    except (KeyError, ValueError, pd.errors.OptionError):  # pragma: no cover
+        pytest.skip("This pandas has no copy-on-write option; it is always on.")
+
+
+def test_evaluation_runs_under_pandas_copy_on_write(tmp_path: Path):
+    run_dir = tmp_path / "run"
+    times = pd.date_range(START, END, freq="D")
+    _write_mizuroute(
+        run_dir / "mizuroute" / "mizuroute_deterministic.nc", times, 1.1 * _hydrograph(times)
+    )
+    _provenance(run_dir, "deterministic")
+    cfg = _config(tmp_path, _write_obs(tmp_path), evaluation={"figures": False})
+    with _copy_on_write():
+        record = evaluate_run(run_dir, cfg)
+    assert record["n_water_years"] == 4
+
+
+def test_climatology_benchmark_matches_hand_computed_values():
+    from snowda.evaluation.historic import _climatology_benchmark
+
+    obs = np.array([10.0, 20.0, 30.0, 40.0])
+    clim_mean = np.array([12.0, 18.0, 33.0, 37.0])
+    clim_median = np.array([11.0, 22.0, 30.0, 36.0])
+    sim = np.array([10.0, 21.0, 28.0, 41.0])
+    out = _climatology_benchmark(sim, obs, clim_mean, clim_median)
+    mae, mae_clim = np.mean(np.abs(sim - obs)), np.mean(np.abs(clim_median - obs))
+    assert out["mae_climatology"] == pytest.approx(mae_clim)
+    assert out["mae_skill"] == pytest.approx(1 - mae / mae_clim)
+    assert out["mse_skill"] == pytest.approx(
+        1 - np.mean((sim - obs) ** 2) / np.mean((clim_mean - obs) ** 2)
+    )
+    a_sim, a_obs = sim - clim_mean, obs - clim_mean
+    assert out["anomaly_correlation"] == pytest.approx(np.corrcoef(a_sim, a_obs)[0, 1])
+    assert out["anomaly_std_ratio"] == pytest.approx(a_sim.std() / a_obs.std())
+    # Climatology itself has no skill against climatology.
+    same = _climatology_benchmark(clim_mean, obs, clim_mean, clim_median)
+    assert same["mse_skill"] == pytest.approx(0.0)
+    assert np.isnan(same["anomaly_correlation"])
+
+
+def test_seasonal_cycle_alone_has_high_kge_but_no_skill_over_climatology(tmp_path: Path):
+    """A run that only knows the average seasonal cycle: good KGE, no skill."""
+    obs_csv = _write_obs(tmp_path)
+    obs = pd.read_csv(obs_csv, parse_dates=["date"]).set_index("date")["discharge_cms"]
+    times = pd.date_range(START, END, freq="D")
+    cycle = obs.groupby([obs.index.month, obs.index.day]).transform("mean")
+    run_dir = tmp_path / "run"
+    _write_mizuroute(
+        run_dir / "mizuroute" / "mizuroute_deterministic.nc",
+        times,
+        cycle.reindex(times).to_numpy(),
+    )
+    _provenance(run_dir, "deterministic")
+    evaluate_run(run_dir, _config(tmp_path, obs_csv, evaluation={"figures": False}))
+
+    summary = json.loads((run_dir / "evaluation" / "historic" / "summary.json").read_text())
+    pooled = summary["estimates"]["deterministic"]["water_year"]
+    assert pooled["kge"] > 0.8
+    assert abs(pooled["mse_skill"]) < 0.2
+    # This cycle averages every year, including the scored one, while the
+    # climatology leaves that year out. The run so holds a 1/N copy of each
+    # year's own departure: correlated, but too small to matter.
+    assert pooled["anomaly_std_ratio"] < 0.2
+    table = pd.read_csv(run_dir / "evaluation" / "historic" / "scores_by_water_year.csv")
+    for column in ("mae_climatology", "mae_skill", "mse_skill", "anomaly_correlation"):
+        assert column in table.columns
+
+
+def test_perfect_run_has_full_skill_over_climatology(tmp_path: Path):
+    run_dir = tmp_path / "run"
+    times = pd.date_range(START, END, freq="D")
+    _write_mizuroute(run_dir / "mizuroute" / "mizuroute_deterministic.nc", times, _hydrograph(times))
+    _provenance(run_dir, "deterministic")
+    evaluate_run(run_dir, _config(tmp_path, _write_obs(tmp_path), evaluation={"figures": False}))
+    table = pd.read_csv(run_dir / "evaluation" / "historic" / "scores_by_water_year.csv")
+    np.testing.assert_allclose(table["mse_skill"], 1.0)
+    np.testing.assert_allclose(table["mae_skill"], 1.0)
+    np.testing.assert_allclose(table["anomaly_correlation"], 1.0)

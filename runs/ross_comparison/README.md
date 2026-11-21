@@ -47,6 +47,12 @@ python -m snowda.workflows.evaluate_run <run_dir>
   (`water_year` or `season`) and estimate. `ensemble` is the equally weighted
   ensemble. `weighted` applies the filter weights to the same members.
 - `historic/summary.json`: the same scores pooled over the scored years.
+- Benchmark columns compare each run with day-of-year climatology built from
+  the full observed record (other years only): `mae_skill` (against the
+  climatological median), `mse_skill` (NSE with the seasonal cycle as the
+  benchmark) and `anomaly_correlation` / `anomaly_std_ratio` (departures from
+  that cycle). KGE and NSE alone reward the seasonal cycle, which climatology
+  already has; these show whether a run adds year-specific information.
 - `historic/series.nc`: daily observation, means, 10/25/50/75/90 % bands and
   weights.
 - `historic/figures/wy_<year>.png`: one figure per water year.

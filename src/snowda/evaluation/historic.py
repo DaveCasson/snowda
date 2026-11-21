@@ -8,6 +8,7 @@ afterwards on the water years they share.
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -72,24 +73,33 @@ def in_season(times: pd.DatetimeIndex, season_months: tuple[int, int]) -> np.nda
 
 
 def climatology_reference(
-    obs: pd.Series, times: pd.DatetimeIndex, water_years: np.ndarray
+    obs: pd.Series,
+    times: pd.DatetimeIndex,
+    water_years: np.ndarray,
+    water_year_start_month: int,
 ) -> np.ndarray:
     """Observed flow on the same calendar day in every other water year.
 
-    Shape ``(time, water_year)``. The column of a time's own water year is
-    NaN, so the verifying observation is never in its own reference.
+    ``obs`` is the full observed record, which may extend beyond ``times``,
+    so the benchmark does not depend on the simulation period. Shape
+    ``(time, water_year)``, one column per observed water year. The column of
+    a time's own water year is NaN, so the verifying observation is never in
+    its own reference.
     """
+    record = obs.dropna()
+    index = pd.DatetimeIndex(record.index)
     frame = pd.DataFrame(
         {
-            "value": obs.to_numpy(dtype=float),
-            "wy": water_years,
-            "key": times.month * 100 + times.day,
+            "value": record.to_numpy(dtype=float),
+            "wy": water_year_of(index, water_year_start_month),
+            "key": index.month * 100 + index.day,
         }
-    ).dropna(subset=["value"])
+    )
     table = frame.pivot_table(index="key", columns="wy", values="value", aggfunc="mean")
     keys = np.asarray(times.month * 100 + times.day)
-    reference = table.reindex(keys).to_numpy(dtype=float)
-    own = np.asarray(table.columns)[None, :] == water_years[:, None]
+    # A copy: under pandas copy-on-write (default from pandas 3) to_numpy is read-only.
+    reference = table.reindex(keys).to_numpy(dtype=float, copy=True)
+    own = np.asarray(table.columns)[None, :] == np.asarray(water_years)[:, None]
     reference[own] = np.nan
     return reference
 
@@ -221,6 +231,64 @@ def _probabilistic(
     return out
 
 
+def _climatology_benchmark(
+    central: np.ndarray,
+    obs: np.ndarray,
+    climatology_mean: np.ndarray,
+    climatology_median: np.ndarray,
+) -> dict[str, float]:
+    """Skill of the central estimate against day-of-year climatology.
+
+    Like-for-like benchmarks for a single series, which the CRPSS against
+    the climatological ensemble is not:
+
+    - ``mae_climatology``: absolute error of the climatological median, and
+      ``mae_skill = 1 - MAE / mae_climatology``.
+    - ``mse_skill = 1 - MSE / MSE(climatological mean)``: NSE with the
+      seasonal cycle, not the long-term mean, as the benchmark.
+    - ``anomaly_correlation``: correlation of the departures of simulation and
+      observation from the climatological mean. The seasonal cycle is removed,
+      so this measures the year-specific signal only.
+    - ``anomaly_std_ratio``: size of the simulated departures over the
+      observed ones. Without bias, ``mse_skill`` is about
+      ``2 r k - k**2`` for correlation ``r`` and ratio ``k``, so it is
+      positive only when ``r > k / 2``.
+
+    Days where the climatology is missing (a leap day with too few years)
+    are left out.
+    """
+    out = {
+        "mae_climatology": float("nan"),
+        "mae_skill": float("nan"),
+        "mse_skill": float("nan"),
+        "anomaly_correlation": float("nan"),
+        "anomaly_std_ratio": float("nan"),
+    }
+    valid = (
+        np.isfinite(central)
+        & np.isfinite(obs)
+        & np.isfinite(climatology_mean)
+        & np.isfinite(climatology_median)
+    )
+    if valid.sum() < 2:
+        return out
+    sim, y = central[valid], obs[valid]
+    mae = float(np.mean(np.abs(sim - y)))
+    out["mae_climatology"] = float(np.mean(np.abs(climatology_median[valid] - y)))
+    if out["mae_climatology"] > 0:
+        out["mae_skill"] = 1.0 - mae / out["mae_climatology"]
+    mse_climatology = float(np.mean((climatology_mean[valid] - y) ** 2))
+    if mse_climatology > 0:
+        out["mse_skill"] = 1.0 - float(np.mean((sim - y) ** 2)) / mse_climatology
+    simulated = sim - climatology_mean[valid]
+    observed = y - climatology_mean[valid]
+    if observed.std() > 0:
+        out["anomaly_std_ratio"] = float(simulated.std() / observed.std())
+        if simulated.std() > 0:
+            out["anomaly_correlation"] = float(np.corrcoef(simulated, observed)[0, 1])
+    return out
+
+
 def _across_years(rows: pd.DataFrame) -> dict[str, float]:
     """Summaries of the per-water-year signatures."""
 
@@ -256,8 +324,13 @@ def evaluate_historic(
     *,
     weights: Optional[pd.DataFrame] = None,
     units: str = "m3 s-1",
+    climatology_obs: Optional[pd.Series] = None,
 ) -> HistoricEvaluation:
     """Score a ``(time, member)`` simulation against observations.
+
+    ``climatology_obs`` is the full observed record the climatology benchmark
+    is built from (default: ``obs``). Passing the whole record gives every
+    run the same benchmark whatever its simulation period.
 
     ``flow`` and ``obs`` share one daily index. ``weights`` is a daily
     ``(time, member)`` frame of filter weights; when given, the run is scored
@@ -287,10 +360,24 @@ def evaluate_historic(
         estimates[ESTIMATE_WEIGHTED] = effective_weights(values, aligned)
     primary = ESTIMATE_WEIGHTED if ESTIMATE_WEIGHTED in estimates else next(iter(estimates))
 
-    reference = climatology_reference(pd.Series(y, index=times), times, water_years)
+    reference = climatology_reference(
+        climatology_obs if climatology_obs is not None else pd.Series(y, index=times),
+        times,
+        water_years,
+        evaluation.water_year_start_month,
+    )
     crps_reference = weighted_crps(reference, effective_weights(reference, None), y)
+    with np.errstate(all="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=RuntimeWarning)
+        climatology_mean = np.nanmean(reference, axis=1)
+        climatology_median = np.nanmedian(reference, axis=1)
 
-    series: dict[str, Any] = {"obs": ("time", y), "crps_climatology": ("time", crps_reference)}
+    series: dict[str, Any] = {
+        "obs": ("time", y),
+        "climatology_mean": ("time", climatology_mean),
+        "climatology_median": ("time", climatology_median),
+        "crps_climatology": ("time", crps_reference),
+    }
     rows: list[dict[str, Any]] = []
     summary: dict[str, Any] = {}
     for name, w in estimates.items():
@@ -335,6 +422,14 @@ def evaluate_historic(
                 }
                 row.update(_central_metrics(central[paired], y[paired], times[paired]))
                 row.update(
+                    _climatology_benchmark(
+                        central[paired],
+                        y[paired],
+                        climatology_mean[paired],
+                        climatology_median[paired],
+                    )
+                )
+                row.update(
                     _probabilistic(
                         values[paired],
                         w[paired],
@@ -359,6 +454,14 @@ def evaluate_historic(
                 "n_water_years": int((table["window"] == window).sum()),
             }
             pooled.update(_central_metrics(central[mask], y[mask], times[mask]))
+            pooled.update(
+                _climatology_benchmark(
+                    central[mask],
+                    y[mask],
+                    climatology_mean[mask],
+                    climatology_median[mask],
+                )
+            )
             pooled.update(
                 _probabilistic(
                     values[mask],
@@ -393,8 +496,13 @@ def evaluate_historic(
             "water_year_start_month": int(evaluation.water_year_start_month),
             "season_months": ",".join(str(m) for m in evaluation.season_months),
             "crps": "weighted empirical CRPS; equals absolute error for one member",
+            "climatology_benchmark": (
+                "mae_skill against the climatological median; mse_skill and "
+                "anomaly_correlation against the climatological mean"
+            ),
             "crps_reference": (
-                "observed flow on the same calendar day in the other water years"
+                "observed flow on the same calendar day in the other water years "
+                "of the full observed record"
             ),
         }
     )

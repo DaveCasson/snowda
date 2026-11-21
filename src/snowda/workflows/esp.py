@@ -259,6 +259,7 @@ def _ensure_summa_restart(
         progress=progress,
         write_config=True,
         update_manager=False,
+        cleanup_staged_config=True,
         log_stdout=cfg.summa_log,
         sim_config=sim_config,
     )
@@ -502,6 +503,7 @@ def run_esp_traces(cfg: PysummadaConfig, esp: EspConfig, run_dir: Path) -> list[
                     run_suffix=run_suffix,
                     write_config=True,
                     update_manager=False,
+                    cleanup_staged_config=True,
                     log_stdout=cfg.summa_log,
                     sim_config=sim_config,
                 )
@@ -625,6 +627,7 @@ def _run_balanced_assignment(
         run_suffix=f"esp_{assignment.forecast_id}_{state_date_key}_year{trace_year}",
         write_config=True,
         update_manager=False,
+        cleanup_staged_config=True,
         log_stdout=cfg.summa_log,
         sim_config=sim_config,
         open_output=False,
