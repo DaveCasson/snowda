@@ -172,6 +172,17 @@ def _ensemble_crps(
     )
 
 
+def _score_only(score: xr.DataArray) -> xr.DataArray:
+    """The array with only its dimension coordinates.
+
+    The likelihood-weighted CRPS path returns no auxiliary coordinates, while
+    ``scores`` keeps ``seg`` and ``valid_time``. An SIR run mixes resampled
+    (equal) and unresampled (likelihood) issues in one month, so the two must
+    agree before they are combined along ``init_time``.
+    """
+    return score.reset_coords(drop=True)
+
+
 def _score_crps_group(
     forecasts: Sequence[EspPairedForecast],
     obs: xr.DataArray,
@@ -204,8 +215,8 @@ def _score_crps_group(
         )
         crpss = skill_score(crps, crps_ref)
         init = pd.Timestamp(forecast.init_time)
-        crps_items.append(crps.expand_dims(init_time=[init]))
-        crpss_items.append(crpss.expand_dims(init_time=[init]))
+        crps_items.append(_score_only(crps).expand_dims(init_time=[init]))
+        crpss_items.append(_score_only(crpss).expand_dims(init_time=[init]))
     crps_by_init = xr.concat(crps_items, dim="init_time", join="outer").rename("crps")
     crpss_by_init = xr.concat(crpss_items, dim="init_time", join="outer").rename(
         "crpss"
@@ -233,9 +244,11 @@ def _stack_peaks(
             ),
         )
         init = pd.Timestamp(forecast.init_time)
-        fcst_items.append(fcst_peak.expand_dims(init_time=[init]))
-        obs_items.append(obs_peak.expand_dims(init_time=[init]))
-        climo_items.append(climo_peak.expand_dims(init_time=[init]))
+        # Likelihood-weighted issues carry a ``weight`` coordinate that equally
+        # weighted (resampled) issues of an SIR run do not; drop it to stack.
+        fcst_items.append(_score_only(fcst_peak).expand_dims(init_time=[init]))
+        obs_items.append(_score_only(obs_peak).expand_dims(init_time=[init]))
+        climo_items.append(_score_only(climo_peak).expand_dims(init_time=[init]))
     fcst_peak = xr.concat(fcst_items, dim="init_time", join="outer")
     obs_peak = xr.concat(obs_items, dim="init_time", join="outer")
     climo_peak = xr.concat(climo_items, dim="init_time", join="outer")
@@ -281,8 +294,8 @@ def _score_peak_group(
         )
         crpss = skill_score(crps, crps_ref)
         init = pd.Timestamp(forecast.init_time)
-        crps_items.append(crps.expand_dims(init_time=[init]))
-        crpss_items.append(crpss.expand_dims(init_time=[init]))
+        crps_items.append(_score_only(crps).expand_dims(init_time=[init]))
+        crpss_items.append(_score_only(crpss).expand_dims(init_time=[init]))
     peak_crps = xr.concat(crps_items, dim="init_time", join="outer").rename("peak_crps")
     peak_crpss = xr.concat(crpss_items, dim="init_time", join="outer").rename(
         "peak_crpss"
@@ -334,8 +347,8 @@ def _score_volume_group(
         )
         crpss = skill_score(crps, crps_ref)
         init = pd.Timestamp(forecast.init_time)
-        crps_items.append(crps.expand_dims(init_time=[init]))
-        crpss_items.append(crpss.expand_dims(init_time=[init]))
+        crps_items.append(_score_only(crps).expand_dims(init_time=[init]))
+        crpss_items.append(_score_only(crpss).expand_dims(init_time=[init]))
     volume_crps = xr.concat(crps_items, dim="init_time", join="outer").rename(
         "volume_crps"
     )

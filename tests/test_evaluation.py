@@ -671,3 +671,32 @@ def test_perfect_run_has_full_skill_over_climatology(tmp_path: Path):
     np.testing.assert_allclose(table["mse_skill"], 1.0)
     np.testing.assert_allclose(table["mae_skill"], 1.0)
     np.testing.assert_allclose(table["anomaly_correlation"], 1.0)
+
+
+def test_esp_metrics_accept_a_mix_of_weighted_and_equal_issues():
+    """An SIR run resamples on some issues only, so weights appear on some issues."""
+    from snowda.workflows.evaluate_esp_streamflow import compute_esp_metrics
+    from tests.test_evaluate_esp_streamflow import _paired_forecast
+
+    obs_times = pd.date_range("1990-01-01", "2004-12-31", freq="D")
+    obs = xr.DataArray(
+        _hydrograph(obs_times), dims=("time",), coords={"time": obs_times},
+        name="obs", attrs={"units": "m3 s-1"},
+    )
+    forecasts = []
+    for year in (2001, 2002, 2003, 2004):
+        start = pd.Timestamp(f"{year}-03-01")
+        truth = _hydrograph(pd.date_range(start, periods=30, freq="D"))
+        forecast = _paired_forecast(
+            str(start.date()), {"a": list(0.9 * truth), "b": list(truth), "c": list(1.1 * truth)}, list(truth)
+        )
+        forecast.fcst.coords["seg"] = 0
+        if year % 2:
+            forecast = type(forecast)(**{**forecast.__dict__, "fcst": forecast.fcst.assign_coords(
+                weight=("member", [0.1, 0.2, 0.7]))})
+        forecasts.append(forecast)
+    thresholds = xr.DataArray([300.0, 400.0], dims=("return_period",), coords={"return_period": [2, 5]})
+    metrics = compute_esp_metrics(forecasts, obs, thresholds, return_periods=[2, 5], bootstrap_iterations=0,
+                                  score_peak=True, score_volume=True)
+    assert int(metrics["n_forecasts"].sum()) == 4
+    assert np.isfinite(metrics["crps_mean"].values).all()

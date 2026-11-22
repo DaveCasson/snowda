@@ -24,17 +24,21 @@ import xarray as xr
 
 from snowda.config.pysummada import StreamflowEvaluationConfig
 from snowda.core.particle_filter import weighted_quantile_rows
+from snowda.evaluation.ensemble_scores import pit_histogram, weighted_pit
 from snowda.evaluation.historic import water_year_of
 from snowda.evaluation.loaders import empirical_return_period_thresholds
+from snowda.evaluation.weights import effective_weights
 from snowda.io.esp_streamflow import (
     DEFAULT_RETURN_PERIODS,
     ENSEMBLE_DIM,
     EspPairedForecast,
+    climatology_window_peaks,
     group_forecasts_by_init_month,
     load_esp_forecasts,
     member_weights,
     peak_over_horizon,
     read_return_period_thresholds,
+    select_return_period_thresholds,
     volume_over_horizon,
 )
 from snowda.utils.logging import get_logger
@@ -53,7 +57,11 @@ FORECAST_DEFAULTS: dict[str, Any] = {
     "return_periods": DEFAULT_RETURN_PERIODS,
     "event_probability_threshold": 0.5,
     "exclude_verification_year": True,
-    "crps_method": "fair",
+    # Plain (ECDF) CRPS, not "fair": likelihood-weighted issues (SIS, and SIR
+    # issues that were not resampled) can only be scored with the plain weighted
+    # CRPS, and the fair estimator is systematically lower for a finite
+    # ensemble. One estimator for every issue keeps runs comparable.
+    "crps_method": "ecdf",
     "fair_brier": True,
     "score_peak": True,
     "score_volume": True,
@@ -71,6 +79,7 @@ class ForecastEvaluation:
     by_issue: pd.DataFrame
     summary: dict[str, Any]
     forecasts: tuple[EspPairedForecast, ...]
+    lead_scores: xr.Dataset
     obs: xr.DataArray
     thresholds: xr.DataArray
 
@@ -85,29 +94,187 @@ def forecast_options(evaluation: StreamflowEvaluationConfig) -> dict[str, Any]:
 def _member_statistics(
     values: xr.DataArray, weights: np.ndarray | None
 ) -> dict[str, float]:
-    """Median, mean and spread of one value per forecast member.
+    """Median, mean, spread and 10/90 % quantiles of one value per member.
 
-    ``weights`` are the likelihood weights of an unresampled (SIS) issue, or
-    ``None`` for equally weighted members. The weighted median follows
-    ``weighted_quantile_rows``; the spread is the weighted standard deviation.
+    ``weights`` are the likelihood weights of an unresampled issue, or
+    ``None`` for equally weighted members. Quantiles follow
+    ``weighted_quantile_rows``; the spread is the (weighted) standard deviation.
     """
     data = np.asarray(values.transpose(ENSEMBLE_DIM).values, dtype=float)
+    empty = {"median": np.nan, "mean": np.nan, "spread": np.nan, "q10": np.nan, "q90": np.nan}
     finite = np.isfinite(data)
     if not finite.any():
-        return {"median": np.nan, "mean": np.nan, "spread": np.nan}
-    if weights is None:
-        sample = data[finite]
-        return {
-            "median": float(np.median(sample)),
-            "mean": float(np.mean(sample)),
-            "spread": float(np.std(sample, ddof=1)) if sample.size > 1 else np.nan,
-        }
-    w = np.where(finite, weights, 0.0)
+        return empty
+    weight_vector = (
+        np.full(data.size, 1.0 / data.size) if weights is None else np.asarray(weights, float)
+    )
+    w = np.where(finite, weight_vector, 0.0)
     w = w / w.sum()
     mean = float(np.sum(w * np.where(finite, data, 0.0)))
-    variance = float(np.sum(w * np.where(finite, data - mean, 0.0) ** 2))
-    median = float(weighted_quantile_rows(data[None, :], weights, [0.5])[0, 0])
-    return {"median": median, "mean": mean, "spread": float(np.sqrt(variance))}
+    q10, median, q90 = weighted_quantile_rows(data[None, :], weight_vector, [0.1, 0.5, 0.9])[0]
+    if weights is None:
+        sample = data[finite]
+        median = float(np.median(sample))
+        spread = float(np.std(sample, ddof=1)) if sample.size > 1 else np.nan
+    else:
+        spread = float(np.sqrt(np.sum(w * np.where(finite, data - mean, 0.0) ** 2)))
+    return {
+        "median": float(median),
+        "mean": mean,
+        "spread": spread,
+        "q10": float(q10),
+        "q90": float(q90),
+    }
+
+
+def forecast_series(
+    forecasts: Sequence[EspPairedForecast],
+    quantiles: Sequence[float] = (0.10, 0.25, 0.50, 0.75, 0.90),
+    lead_scores: xr.Dataset | None = None,
+) -> xr.Dataset:
+    """Forecast mean and quantiles for every issue, aligned on lead time.
+
+    Dims ``(init_time, lead, quantile)``. Likelihood-weighted issues use their
+    member weights. Shorter issues (May) are NaN past their last lead. This is
+    what a comparison of forecast fans between runs needs without the traces.
+    """
+    ordered = sorted(forecasts, key=lambda item: pd.Timestamp(item.init_time))
+    if not ordered:
+        raise ValueError("No forecasts to tabulate.")
+    n_lead = max(int(item.fcst.sizes["lead"]) for item in ordered)
+    shape = (len(ordered), n_lead)
+    obs = np.full(shape, np.nan)
+    mean = np.full(shape, np.nan)
+    bands = np.full(shape + (len(quantiles),), np.nan)
+    valid = np.full(shape, np.datetime64("NaT"), dtype="datetime64[ns]")
+    n_eff = np.full(len(ordered), np.nan)
+    for i, forecast in enumerate(ordered):
+        leads = np.asarray(forecast.fcst["lead"].values, dtype=int)
+        keep = (leads >= 0) & (leads < n_lead)
+        values = np.asarray(forecast.fcst.transpose("lead", ENSEMBLE_DIM).values, dtype=float)
+        weights = member_weights(forecast.fcst)
+        member_w = (
+            np.full(values.shape[1], 1.0 / values.shape[1]) if weights is None else weights
+        )
+        n_eff[i] = 1.0 / np.sum(np.square(member_w / member_w.sum()))
+        finite = np.isfinite(values)
+        w = np.where(finite, member_w, 0.0)
+        totals = w.sum(axis=1, keepdims=True)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            row_mean = np.sum(np.where(finite, values, 0.0) * w, axis=1) / totals[:, 0]
+        mean[i, leads[keep]] = row_mean[keep]
+        bands[i, leads[keep]] = weighted_quantile_rows(values, member_w, quantiles)[keep]
+        obs[i, leads[keep]] = np.asarray(forecast.obs.values, dtype=float)[keep]
+        valid[i, leads[keep]] = pd.DatetimeIndex(forecast.valid_time.values)[keep].to_numpy()
+    init = pd.DatetimeIndex([pd.Timestamp(item.init_time) for item in ordered])
+    dataset = xr.Dataset(
+        {
+            "obs": (("init_time", "lead"), obs),
+            "mean": (("init_time", "lead"), mean),
+            "quantiles": (("init_time", "lead", "quantile"), bands),
+            "valid_time": (("init_time", "lead"), valid),
+            "n_eff": ("init_time", n_eff),
+            "init_month": ("init_time", [item.init_month for item in ordered]),
+        },
+        coords={
+            "init_time": init.to_numpy(),
+            "lead": np.arange(n_lead),
+            "quantile": list(quantiles),
+        },
+        attrs={
+            "description": (
+                "Daily ESP streamflow per issue: mean and quantiles (likelihood-"
+                "weighted where the issue carries weights) with the paired observation."
+            ),
+        },
+    )
+    if lead_scores is not None:
+        aligned = lead_scores.reindex(init_time=dataset["init_time"], lead=dataset["lead"])
+        dataset["crps"] = aligned["crps"].transpose("init_time", "lead")
+        dataset["crpss"] = aligned["crpss"].transpose("init_time", "lead")
+    return dataset
+
+
+def _event_columns(
+    forecast: EspPairedForecast,
+    fcst_peak: xr.DataArray,
+    obs_peak: xr.DataArray,
+    weights: np.ndarray | None,
+    obs: xr.DataArray,
+    thresholds: xr.DataArray | None,
+    *,
+    exclude_verification_year: bool,
+) -> dict[str, float]:
+    """Weighted peak-exceedance probability, outcome and climatological rate."""
+    if thresholds is None:
+        return {}
+    peaks = np.asarray(fcst_peak.transpose(ENSEMBLE_DIM).values, dtype=float)
+    finite = np.isfinite(peaks)
+    if not finite.any():
+        return {}
+    w = np.full(peaks.size, 1.0) if weights is None else np.asarray(weights, float)
+    w = np.where(finite, w, 0.0)
+    w = w / w.sum()
+    exclude = [int(pd.Timestamp(forecast.init_time).year)] if exclude_verification_year else []
+    climatology = climatology_window_peaks(
+        obs, forecast.init_time, int(forecast.fcst.sizes["lead"]), exclude_years=exclude
+    ).values
+    climatology = climatology[np.isfinite(climatology)]
+    observed = float(obs_peak)
+    out: dict[str, float] = {}
+    for period in thresholds["return_period"].values:
+        threshold = float(thresholds.sel(return_period=period))
+        tag = f"{int(period)}y"
+        out[f"p_exceed_{tag}"] = float(np.sum(w * (np.where(finite, peaks, -np.inf) >= threshold)))
+        out[f"obs_exceed_{tag}"] = float(observed >= threshold) if np.isfinite(observed) else np.nan
+        out[f"p_climatology_{tag}"] = (
+            float(np.mean(climatology >= threshold)) if climatology.size else np.nan
+        )
+    return out
+
+
+def weighted_pit_by_month(
+    forecasts: Sequence[EspPairedForecast], bins: int = 10
+) -> dict[str, list[float]]:
+    """PIT histogram of daily flow per issue month, using member weights.
+
+    Pooled over every lead and issue of the month. Unlike the rank histogram,
+    this uses the likelihood weights of SIS issues, so it shows the
+    calibration of the distribution the forecast actually issues.
+    """
+    pooled: dict[str, tuple[list[np.ndarray], list[np.ndarray]]] = {}
+    for forecast in forecasts:
+        values = np.asarray(forecast.fcst.transpose("lead", ENSEMBLE_DIM).values, dtype=float)
+        weights = member_weights(forecast.fcst)
+        lower, upper = weighted_pit(
+            values,
+            effective_weights(values, weights),
+            np.asarray(forecast.obs.values, dtype=float),
+        )
+        bucket = pooled.setdefault(forecast.init_month, ([], []))
+        bucket[0].append(lower)
+        bucket[1].append(upper)
+    return {
+        month: pit_histogram(np.concatenate(low), np.concatenate(high), bins).tolist()
+        for month, (low, high) in sorted(pooled.items())
+    }
+
+
+def _brier_skill(rows: pd.DataFrame) -> dict[str, float]:
+    """Brier skill of the weighted exceedance probabilities against climatology."""
+    out: dict[str, float] = {}
+    for column in [c for c in rows.columns if c.startswith("p_exceed_")]:
+        tag = column[len("p_exceed_"):]
+        frame = rows[[column, f"obs_exceed_{tag}", f"p_climatology_{tag}"]].dropna()
+        if frame.empty:
+            continue
+        outcome = frame[f"obs_exceed_{tag}"]
+        brier = float(np.mean((frame[column] - outcome) ** 2))
+        reference = float(np.mean((frame[f"p_climatology_{tag}"] - outcome) ** 2))
+        out[f"brier_{tag}"] = brier
+        out[f"bss_weighted_{tag}"] = 1.0 - brier / reference if reference > 0 else float("nan")
+        out[f"n_events_{tag}"] = int(outcome.sum())
+    return out
 
 
 def scores_by_issue(
@@ -117,15 +284,30 @@ def scores_by_issue(
     exclude_verification_year: bool,
     crps_method: str,
     water_year_start_month: int,
-) -> pd.DataFrame:
-    """One row per forecast issue date."""
+    thresholds: xr.DataArray | None = None,
+) -> tuple[pd.DataFrame, xr.Dataset]:
+    """One row per forecast issue date, and CRPS / CRPSS per issue and lead.
+
+    The second result has dims ``(init_time, lead)``; it lets two runs be
+    compared lead by lead on the issue dates they share.
+
+    With ``thresholds`` (``return_period`` coordinate), each row also holds,
+    per return period ``T``: ``p_exceed_{T}y``, the (likelihood-weighted)
+    probability that the peak over the horizon exceeds the threshold;
+    ``obs_exceed_{T}y``, whether it did; and ``p_climatology_{T}y``, the
+    fraction of other years whose observed peak in the same window did.
+    """
     rows: list[dict[str, Any]] = []
+    lead_crps: list[xr.DataArray] = []
+    lead_crpss: list[xr.DataArray] = []
     for init_month, group in group_forecasts_by_init_month(forecasts).items():
         kwargs = {
             "exclude_verification_year": exclude_verification_year,
             "crps_method": crps_method,
         }
         crps, crpss = _score_crps_group(group, obs, **kwargs)
+        lead_crps.append(crps)
+        lead_crpss.append(crpss)
         peak_crps, peak_crpss = _score_peak_group(group, obs, **kwargs)
         volume_crps, volume_crpss = _score_volume_group(group, obs, **kwargs)
         for forecast in group:
@@ -136,8 +318,12 @@ def scores_by_issue(
             volume = _member_statistics(fcst_volume, weights)
             peak = _member_statistics(fcst_peak, weights)
             observed_volume = float(obs_volume)
+            events = _event_columns(
+                forecast, fcst_peak, obs_peak, weights, obs, thresholds,
+                exclude_verification_year=exclude_verification_year,
+            )
             rows.append(
-                {
+                events | {
                     "init_time": init,
                     "init_month": init_month,
                     "water_year": int(
@@ -159,6 +345,8 @@ def scores_by_issue(
                     "volume_median": volume["median"],
                     "volume_mean": volume["mean"],
                     "volume_spread": volume["spread"],
+                    "volume_q10": volume["q10"],
+                    "volume_q90": volume["q90"],
                     "volume_error_pct": (
                         100.0 * (volume["median"] - observed_volume) / observed_volume
                         if np.isfinite(observed_volume) and observed_volume > 0
@@ -168,14 +356,22 @@ def scores_by_issue(
                     "volume_crpss": float(volume_crpss.sel(init_time=init)),
                     "peak_obs": float(obs_peak),
                     "peak_median": peak["median"],
+                    "peak_q10": peak["q10"],
+                    "peak_q90": peak["q90"],
                     "peak_crps": float(peak_crps.sel(init_time=init)),
                     "peak_crpss": float(peak_crpss.sel(init_time=init)),
                 }
             )
     table = pd.DataFrame(rows)
+    lead_scores = xr.Dataset(
+        {
+            "crps": xr.concat(lead_crps, dim="init_time", join="outer"),
+            "crpss": xr.concat(lead_crpss, dim="init_time", join="outer"),
+        }
+    ).sortby("init_time")
     if not table.empty:
         table = table.sort_values(["init_month", "init_time"]).reset_index(drop=True)
-    return table
+    return table, lead_scores
 
 
 def summarise_by_issue_month(by_issue: pd.DataFrame) -> dict[str, Any]:
@@ -207,7 +403,7 @@ def summarise_by_issue_month(by_issue: pd.DataFrame) -> dict[str, Any]:
             "volume_spread_skill": spread_skill,
             "peak_crps_mean": float(rows["peak_crps"].mean()),
             "peak_crpss_mean": float(rows["peak_crpss"].mean()),
-        }
+        } | _brier_skill(rows)
     return out
 
 
@@ -241,12 +437,13 @@ def evaluate_forecasts(
     metrics = compute_esp_metrics(forecasts, obs, thresholds, **options)
     metrics.attrs["thresholds_source"] = str(thresholds.attrs.get("source", ""))
     write_esp_evaluation_products(metrics, out_dir)
-    by_issue = scores_by_issue(
+    by_issue, lead_scores = scores_by_issue(
         forecasts,
         obs,
         exclude_verification_year=bool(options["exclude_verification_year"]),
         crps_method=str(options["crps_method"]),
         water_year_start_month=evaluation.water_year_start_month,
+        thresholds=select_return_period_thresholds(thresholds, options["return_periods"]),
     )
     summary = {
         "n_forecasts": int(len(by_issue)),
@@ -256,12 +453,19 @@ def evaluate_forecasts(
         "skill_reference": "observational streamflow climatology",
         "thresholds_source": metrics.attrs["thresholds_source"],
         "by_issue_month": summarise_by_issue_month(by_issue),
+        "pit_histogram_by_issue_month": weighted_pit_by_month(forecasts),
+        "event_scores": (
+            "bss_weighted_<T>y: Brier skill of the likelihood-weighted probability that "
+            "the peak over the horizon exceeds the T-year threshold, against the "
+            "observed rate in the same window of other years (plain Brier, no fair correction)."
+        ),
     }
     return ForecastEvaluation(
         metrics=metrics,
         by_issue=by_issue,
         summary=summary,
         forecasts=tuple(forecasts),
+        lead_scores=lead_scores,
         obs=obs,
         thresholds=thresholds,
     )

@@ -11,6 +11,8 @@ Layout written::
       forecast/scores_by_issue.csv       one row per forecast issue date
       forecast/summary.json              scores per issue month
       forecast/metrics.nc, metrics.json  lead-time, threshold and rank scores
+      forecast/series.nc                 per-issue forecast mean and quantiles
+      swe/series.nc                      daily ensemble (and weighted) SWE
       da/updates.csv                     filter diagnostics per assimilation date
 
 ``historic`` is written for every run mode. ``forecast`` is written for the
@@ -39,7 +41,11 @@ from snowda.config.run_modes import (
 )
 from snowda.evaluation import figures
 from snowda.evaluation.da import update_diagnostics
-from snowda.evaluation.forecast import ForecastEvaluation, evaluate_forecasts
+from snowda.evaluation.forecast import (
+    ForecastEvaluation,
+    evaluate_forecasts,
+    forecast_series,
+)
 from snowda.evaluation.historic import evaluate_historic
 from snowda.evaluation.loaders import (
     load_historic_flow,
@@ -48,6 +54,7 @@ from snowda.evaluation.loaders import (
     pair_historic,
     read_json,
 )
+from snowda.evaluation.swe import swe_series
 from snowda.evaluation.weights import filter_weight_timeline
 from snowda.io.esp_streamflow import discover_esp_mizuroute_outputs
 from snowda.utils.logging import get_logger
@@ -142,12 +149,43 @@ def _evaluate_forecast(
     result = evaluate_forecasts(run_dir, cfg.evaluation, out_dir)
     result.by_issue.to_csv(out_dir / "scores_by_issue.csv", index=False)
     _write_json(out_dir / "summary.json", result.summary)
+    forecast_series(result.forecasts, lead_scores=result.lead_scores).to_netcdf(
+        out_dir / "series.nc", engine="scipy"
+    )
     return result, [
         "forecast/scores_by_issue.csv",
         "forecast/summary.json",
+        "forecast/series.nc",
         "forecast/metrics.nc",
         "forecast/metrics.json",
     ]
+
+
+def _load_swe(run_dir: Path, cfg: PysummadaConfig):
+    """Member SWE traces, or ``None`` when not wanted or not readable."""
+    if not (cfg.evaluation.swe or (cfg.evaluation.figures and cfg.evaluation.figures_swe)):
+        return None
+    try:
+        from snowda.io.da_traces import load_da_swe
+
+        return load_da_swe(run_dir)
+    except Exception as exc:  # SWE is optional: a multi-HRU or missing SUMMA output
+        log.warning("SWE skipped: %s", exc)
+        return None
+
+
+def _write_swe(historic, swe, out_dir: Path) -> list[str]:
+    weights = None
+    if "weights" in historic.series:
+        weights = historic.series["weights"].to_pandas()
+    try:
+        dataset = swe_series(swe, weights=weights)
+    except Exception as exc:
+        log.warning("SWE series skipped: %s", exc)
+        return []
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dataset.to_netcdf(out_dir / "series.nc", engine="scipy")
+    return ["swe/series.nc"]
 
 
 def _write_figures(
@@ -157,16 +195,11 @@ def _write_figures(
     historic,
     forecast: Optional[ForecastEvaluation],
     updates,
+    swe=None,
 ) -> list[str]:
     written: list[Path] = []
-    swe = None
-    if updates is not None and cfg.evaluation.figures_swe:
-        try:
-            from snowda.io.da_traces import load_da_swe
-
-            swe = load_da_swe(run_dir)
-        except Exception as exc:  # the SWE panel is optional
-            log.warning("SWE panel skipped: %s", exc)
+    if not cfg.evaluation.figures_swe:
+        swe = None
     if historic is not None:
         figure_dir = out_dir / "historic" / "figures"
         written.extend(
@@ -245,8 +278,14 @@ def evaluate_run(
         update_diagnostics(root, updates).to_csv(out_dir / "da" / "updates.csv", index=False)
         outputs.append("da/updates.csv")
 
+    swe = _load_swe(root, cfg)
+    if swe is not None and cfg.evaluation.swe:
+        outputs.extend(_write_swe(historic, swe, out_dir / "swe"))
+
     if cfg.evaluation.figures:
-        outputs.extend(_write_figures(root, cfg, out_dir, historic, forecast, updates))
+        outputs.extend(
+            _write_figures(root, cfg, out_dir, historic, forecast, updates, swe=swe)
+        )
 
     record = {
         "timestamp_utc": utc_timestamp(),
@@ -266,6 +305,8 @@ def evaluate_run(
         "outputs": outputs,
     }
     _write_json(out_dir / "evaluation.json", record)
+    # A successful evaluation replaces any earlier failure record.
+    (out_dir / "FAILED.txt").unlink(missing_ok=True)
     log.info("Evaluation complete: %s", out_dir)
     return _plain(record)
 

@@ -68,6 +68,8 @@ class StreamflowEvaluationConfig:
     # Add a SWE panel to water-year figures of assimilating runs. Reading
     # member SWE from every SUMMA output file is the slow part of evaluation.
     figures_swe: bool = True
+    # Write daily ensemble SWE to evaluation/swe/series.nc for every ensemble run.
+    swe: bool = True
     # Keyword overrides for ``compute_esp_metrics`` (see FORECAST_EVALUATION_KEYS).
     forecast: Mapping[str, Any] = field(default_factory=dict)
 
@@ -1015,6 +1017,7 @@ def _load_evaluation_config(
         min_coverage=min_coverage,
         figures=bool(raw.get("figures", True)),
         figures_swe=bool(raw.get("figures_swe", True)),
+        swe=bool(raw.get("swe", True)),
         forecast=dict(forecast),
         obs_csv=Path(obs_csv),
         variable=str(raw.get("variable", "IRFroutedRunoff")),
