@@ -189,11 +189,8 @@ class EnsembleFileWriter:
             output_fm_df.to_csv(output_fm_path, sep="\t", header=False)
             fm_list.append(str(output_fm_path))
 
-        write_simulation_times(
-            [self.config.base_file_manager],
-            self.config.start_time,
-            self.config.end_time,
-        )
+        # The base file manager is a shared input and is left unchanged; each
+        # member's copy above carries this run's period.
         return fm_list
 
     def write_forcing_file_list(self) -> None:

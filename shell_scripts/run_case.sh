@@ -11,9 +11,9 @@
 #
 # Running this script submits one job per config. The model starts only
 # inside the job.
-#   ./run_case.sh ../runs/ross_comparison_anvil/esp_sis.yaml
-#   ./run_case.sh ../runs/ross_comparison_anvil/*.yaml      # all six, in parallel
-#   ./run_case.sh --dry-run ../runs/ross_comparison_anvil/*.yaml
+#   ./run_case.sh ../runs/ross_lumped_comparison_anvil/esp_sis.yaml
+#   ./run_case.sh ../runs/ross_lumped_comparison_anvil/*.yaml      # all six, in parallel
+#   ./run_case.sh --dry-run ../runs/*_comparison_anvil/*.yaml      # every model
 #
 # Each job asks for as many CPUs as `num_workers` in its YAML (at least 4),
 # so keep `num_workers` equal to `num_ens`. Anvil's shared partition gives
@@ -21,13 +21,15 @@
 #
 # When a run finishes, its evaluation/ folder, provenance.json and
 # config.resolved.json are copied to $SNOWDA_RESULTS/<case_name>/<run folder>.
+# SNOWDA_RESULTS defaults to outputs/<set> in the repo, where <set> is the
+# config's folder without "_anvil" (a smoke/ folder counts as its parent), e.g.
+# outputs/chena_lumped_comparison.
 # Model output stays in the config's output_dir (scratch, which is purged).
 
 set -euo pipefail
 
 REPO="${SNOWDA_REPO:-/home/x-dcasson/GitRepos/snowda}"
 VENV="${SNOWDA_VENV:-/home/x-dcasson/snowda/bin/activate}"
-RESULTS="${SNOWDA_RESULTS:-$REPO/outputs/ross_comparison}"
 MIN_CPUS=4
 
 yaml_value() {
@@ -75,11 +77,18 @@ if [[ -z "${SLURM_JOB_ID:-}" ]]; then
 fi
 
 CONFIG="$1"
+SET_DIR="$(dirname "$CONFIG")"
+if [[ "$(basename "$SET_DIR")" == "smoke" ]]; then
+  SET_DIR="$(dirname "$SET_DIR")"
+fi
+SET="$(basename "$SET_DIR")"
+RESULTS="${SNOWDA_RESULTS:-$REPO/outputs/${SET%_anvil}}"
 echo "Job started: $(date)"
 echo "Job ID: ${SLURM_JOB_ID}"
 echo "Node: $(hostname)"
 echo "CPUs: ${SLURM_CPUS_PER_TASK:-unset}"
 echo "Config: $CONFIG"
+echo "Results: $RESULTS"
 echo "Commit: $(git -C "$REPO" rev-parse HEAD 2>/dev/null || echo unknown)"
 
 source "$VENV"

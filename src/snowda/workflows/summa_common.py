@@ -191,12 +191,14 @@ def apply_run_time(
     start_time: datetime,
     end_time: datetime,
 ) -> dict[str, Any]:
+    """Set one segment's start and end on this run's member file managers.
+
+    Only the copies in the run folder change. ``cfg.base_file_manager`` is a
+    shared, often version-controlled input: runs on the same settings may run
+    at the same time, and nothing reads its dates (ESP passes its own).
+    """
     current_run_config = assimilation.update_run_time(start_time, end_time)
-    write_simulation_times(
-        [*file_managers, cfg.base_file_manager],
-        start_time,
-        end_time,
-    )
+    write_simulation_times(file_managers, start_time, end_time)
     return current_run_config
 
 

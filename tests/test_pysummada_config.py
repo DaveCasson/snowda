@@ -371,13 +371,14 @@ def test_ensemble_file_managers_write_yaml_times(tmp_path: Path) -> None:
     assert Path(paths[0]) == run_dir / "fileManagerEns001.txt"
     assert not (tmp_path / "fileManagerEns001.txt").exists()
     ens_text = Path(paths[0]).read_text(encoding="utf-8")
-    base_text = cfg.base_file_manager.read_text(encoding="utf-8")
-    for text in (ens_text, base_text):
-        assert "2020-01-01 00:00" in text
-        assert "2020-01-02 00:00" in text
-        assert "2011-01-01 01:00" not in text
-        assert "2018-12-31 23:00" not in text
+    assert "2020-01-01 00:00" in ens_text
+    assert "2020-01-02 00:00" in ens_text
+    assert "2011-01-01 01:00" not in ens_text
+    assert "2018-12-31 23:00" not in ens_text
     assert "'/tmp/output/'" in ens_text
+    # The shared base file manager keeps its own dates.
+    base_text = cfg.base_file_manager.read_text(encoding="utf-8")
+    assert "2011-01-01 01:00" in base_text and "2018-12-31 23:00" in base_text
 
 
 def test_relative_summa_directories_are_anchored_to_the_base_file_manager(

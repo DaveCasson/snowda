@@ -1,4 +1,10 @@
-"""The Ross comparison configs must stay aligned, or their scores are not comparable."""
+"""The comparison configs must stay aligned, or their scores are not comparable.
+
+Every model in models/ has a local set (runs/<model>_comparison) and an Anvil
+set (runs/<model>_comparison_anvil). Within a set the runs must match; the two
+sets of one model must match apart from paths; and every model must use the
+same period, ensemble, ESP, filter and evaluation settings as Ross lumped.
+"""
 
 from __future__ import annotations
 
@@ -9,10 +15,13 @@ import yaml
 
 from snowda.config.run_modes import ASSIMILATION_MODES, FORECAST_MODES, RUN_MODES
 
-RUNS = Path(__file__).resolve().parents[1] / "runs"
+REPO = Path(__file__).resolve().parents[1]
+RUNS = REPO / "runs"
+MODELS = sorted(path.name for path in (REPO / "models").iterdir() if (path / "SUMMA").is_dir())
 CONFIG_DIRS = {
-    "local": RUNS / "ross_comparison",
-    "anvil": RUNS / "ross_comparison_anvil",
+    f"{model}{suffix}": RUNS / f"{model}_comparison{suffix}"
+    for model in MODELS
+    for suffix in ("", "_anvil")
 }
 ENSEMBLE_KEYS = (
     "num_ens",
@@ -98,9 +107,18 @@ def _without_paths(value):
     return value
 
 
-def test_anvil_set_matches_the_local_set_apart_from_paths() -> None:
-    local = _load(CONFIG_DIRS["local"])
-    anvil = _load(CONFIG_DIRS["anvil"])
+def test_every_model_has_a_local_and_an_anvil_set() -> None:
+    assert "ross_lumped" in MODELS
+    for name, folder in CONFIG_DIRS.items():
+        assert folder.is_dir(), f"{name}: missing {folder}"
+
+
+@pytest.mark.parametrize("model", MODELS)
+def test_anvil_set_matches_the_local_set_apart_from_paths(model: str) -> None:
+    local_dir = CONFIG_DIRS[model]
+    anvil_dir = CONFIG_DIRS[f"{model}_anvil"]
+    local = _load(local_dir)
+    anvil = _load(anvil_dir)
     assert set(local) == set(anvil)
     for name in local:
         ours = _without_paths(local[name])
@@ -109,4 +127,33 @@ def test_anvil_set_matches_the_local_set_apart_from_paths() -> None:
         ours.pop("num_workers", None)
         theirs.pop("num_workers", None)
         assert ours == theirs, name
-        assert "/Users/" not in (CONFIG_DIRS["anvil"] / f"{name}.yaml").read_text()
+        assert "/Users/" not in (anvil_dir / f"{name}.yaml").read_text()
+        assert "/anvil/" not in (local_dir / f"{name}.yaml").read_text()
+        assert "/x-dcasson/" not in (local_dir / f"{name}.yaml").read_text()
+
+
+# Settings that differ between models: names, basin-specific observations and
+# the SWE station mapping. Everything else must match Ross lumped.
+_PER_MODEL_KEYS = ("case_name", "model_run_id", "description")
+
+
+def _shared_settings(cfg: dict) -> dict:
+    shared = _without_paths(cfg)
+    for key in _PER_MODEL_KEYS:
+        shared.pop(key, None)
+    for block in (shared, shared.get("esp", {})):
+        if isinstance(block.get("mizuroute"), dict):
+            block["mizuroute"].pop("case_name", None)
+    if "assimilation" in shared:
+        shared["assimilation"].pop("hru_stations", None)
+    return shared
+
+
+@pytest.mark.parametrize("model", [m for m in MODELS if m != "ross_lumped"])
+def test_every_model_uses_the_ross_settings(model: str) -> None:
+    ross = _load(CONFIG_DIRS["ross_lumped_anvil"])
+    other = _load(CONFIG_DIRS[f"{model}_anvil"])
+    assert set(other) == set(ross)
+    for name in ross:
+        assert _shared_settings(other[name]) == _shared_settings(ross[name]), name
+        assert other[name]["case_name"] == f"{model}_{name}"

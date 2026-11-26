@@ -859,3 +859,39 @@ def test_sir_swaps_mizuroute_restarts_with_summa_donors(tmp_path: Path) -> None:
     assert restarts["001"].parent.name == "001"
     assert restarts["002"].parent.name == "002"
     assert not (restart_root / ".resample_stage").exists()
+
+
+def test_run_setup_leaves_the_base_file_manager_unchanged(tmp_path: Path) -> None:
+    """Member copies in the run folder carry the period; the shared base file does not change."""
+    from datetime import datetime
+
+    from snowda.core.assimilation import DataAssimilationCore
+    from snowda.workflows.summa_common import apply_run_time
+
+    forcing = tmp_path / "ensemble"
+    for label in ("001", "002"):
+        (forcing / label).mkdir(parents=True)
+        (forcing / label / f"ensMember_{label}.nc").write_bytes(b"netcdf")
+    config_file = _build_config(
+        tmp_path,
+        extra={
+            "num_ens": 2,
+            "ensemble_forcing_mode": "historic",
+            "ensemble_forcing_dir": str(forcing),
+            "start_time": "2012-08-01 00:00",
+            "end_time": "2014-08-01 00:00",
+        },
+    )
+    cfg = load_pysummada_config(config_file)
+    before = cfg.base_file_manager.read_bytes()
+
+    writer = EnsembleFileWriter(cfg, run_dir=tmp_path / "run")
+    managers = writer.write_ens_file_managers()
+    assimilation = DataAssimilationCore(cfg)
+    assimilation.create_ens_config(managers)
+    apply_run_time(cfg, assimilation, managers, datetime(2013, 3, 1), datetime(2013, 4, 1))
+
+    assert cfg.base_file_manager.read_bytes() == before
+    for manager in managers:
+        text = Path(manager).read_text(encoding="utf-8")
+        assert "'2013-03-01 00:00'" in text and "'2013-04-01 00:00'" in text
