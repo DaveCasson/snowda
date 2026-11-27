@@ -209,6 +209,8 @@ __marimo__/
 # output
 /outputs/*
 timing_stats
-
+/notebooks/timing_stats
+/notebooks/visualization_testing/figs/*
+/notebooks/visualization_publication/figs/*
 # macOS
 .DS_Store
