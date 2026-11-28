@@ -5,7 +5,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, Optional, Sequence
+from typing import Any, Dict, Optional, Sequence, Union
 
 from snowda.config.loader import as_config_dict
 from snowda.config.run_dir import run_name_from_config
@@ -215,6 +215,11 @@ class PysummadaConfig:
     season_start_month: Optional[int] = None
     run_name: Optional[str] = None
     run_mode: Optional[str] = None
+    # Tar bulk model files into <run_dir>/archive after the run is evaluated.
+    archive_model_files: bool = True
+    # Deterministic runs only: split the domain into this many GRU ranges and
+    # run one ``summa.exe -g`` per range. "auto" uses ``num_workers``. 1 is off.
+    gru_chunks: Union[int, str] = 1
 
     @property
     def model_result_output_dir(self) -> Path:
@@ -289,6 +294,7 @@ def load_pysummada_config(
     num_workers = int(cfg.get("num_workers", 5))
     if num_workers < 1:
         raise ValueError("`num_workers` must be >= 1.")
+    gru_chunks = _parse_gru_chunks(cfg.get("gru_chunks", 1))
     if ensemble_members is not None and len(ensemble_members) != num_ens:
         raise ValueError(
             f"`ensemble_members` has {len(ensemble_members)} ids but `num_ens` is {num_ens}."
@@ -404,7 +410,29 @@ def load_pysummada_config(
         mizuroute=mizuroute,
         evaluation=evaluation,
         num_workers=num_workers,
+        archive_model_files=bool(cfg.get("archive_model_files", True)),
+        gru_chunks=gru_chunks,
     )
+
+
+def _parse_gru_chunks(raw: Any) -> Union[int, str]:
+    if isinstance(raw, str) and raw.strip().lower() == "auto":
+        return "auto"
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError("`gru_chunks` must be a positive integer or 'auto'.") from None
+    if isinstance(raw, bool) or value < 1 or str(value) != str(raw).strip():
+        raise ValueError("`gru_chunks` must be a positive integer or 'auto'.")
+    return value
+
+
+def _reject_gru_chunks(cfg: PysummadaConfig, workflow: str) -> None:
+    if cfg.gru_chunks != 1:
+        raise ValueError(
+            f"`gru_chunks` only applies to deterministic runs; {workflow} runs "
+            "each member as one SUMMA process. Remove it or set it to 1."
+        )
 
 
 def validate_deterministic_config(cfg: PysummadaConfig) -> None:
@@ -417,9 +445,12 @@ def validate_deterministic_config(cfg: PysummadaConfig) -> None:
         raise ValueError(
             "`evaluation` requires top-level `mizuroute` so routed streamflow exists."
         )
+    if cfg.gru_chunks != 1 and cfg.num_ens != 1:
+        raise ValueError("`gru_chunks` needs `num_ens: 1` (one SUMMA member).")
 
 
 def validate_esp_config(cfg: PysummadaConfig) -> None:
+    _reject_gru_chunks(cfg, "ESP")
     if cfg.esp is None or not cfg.esp.enabled:
         raise ValueError(
             "ESP workflow requires an `esp` section with forecast years/dates."
@@ -439,6 +470,7 @@ def validate_esp_config(cfg: PysummadaConfig) -> None:
 
 
 def validate_da_config(cfg: PysummadaConfig) -> None:
+    _reject_gru_chunks(cfg, "DA")
     if cfg.esp is None or not cfg.esp.enabled:
         raise ValueError(
             "SUMMA DA requires an `esp` section; DA always runs ESP after assimilation."
@@ -462,6 +494,7 @@ def validate_da_config(cfg: PysummadaConfig) -> None:
 
 
 def validate_historic_da_config(cfg: PysummadaConfig) -> None:
+    _reject_gru_chunks(cfg, "historic DA")
     if cfg.esp is not None:
         raise ValueError(
             "Historic SUMMA DA does not run ESP. Remove the `esp` section, "
@@ -476,6 +509,7 @@ def validate_historic_da_config(cfg: PysummadaConfig) -> None:
 
 
 def validate_historic_config(cfg: PysummadaConfig) -> None:
+    _reject_gru_chunks(cfg, "historic ensemble")
     if cfg.ensemble_forcing_mode != "historic":
         raise ValueError(
             "Historic SUMMA requires `ensemble_forcing_mode: historic`. "

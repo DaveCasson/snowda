@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict
 
-from snowda.adapters.pysumma import run_ensemble, run_simulation
+from snowda.adapters.pysumma import netcdf_lock, run_ensemble, run_gru_chunks, run_simulation
 from snowda.config.loader import as_config_dict, config_label
 from snowda.config.pysummada import (
     PysummadaConfig,
@@ -18,6 +18,14 @@ from snowda.config.pysummada import (
 from snowda.config.run_dir import make_run_dir, run_name_from_config, utc_timestamp
 from snowda.config.run_modes import DETERMINISTIC, check_run_mode
 from snowda.evaluation import evaluate_run_safely
+from snowda.io.run_archive import archive_run_safely
+from snowda.io.summa_gru_chunks import (
+    attributes_path,
+    balanced_gru_chunks,
+    hru_counts_per_gru,
+    merge_gru_outputs,
+    resolve_gru_chunk_count,
+)
 from snowda.utils.logging import configure_logging, get_logger
 from snowda.workflows.evaluate_streamflow import evaluate_deterministic_run
 from snowda.workflows.summa_common import (
@@ -82,15 +90,29 @@ def _run_summa_deterministic(config: Mapping[str, Any], label: str) -> Path:
         summa_run_output_dir(run_dir),
     )
     log.info("SUMMA outputPath: %s", summa_output_dir)
-    run_ensemble(
-        str(cfg.summa_exe),
-        current_run_config,
-        num_workers=cfg.num_workers,
-        run_suffix=cfg.end_time.strftime("%Y_%m_%d"),
-        freq_restart=freq_restart,
-        progress=progress,
-        log_stdout=True,
-    )
+    gru_chunks = _plan_gru_chunks(cfg, current_run_config, log)
+    run_suffix = cfg.end_time.strftime("%Y_%m_%d")
+    if len(gru_chunks) > 1:
+        run_gru_chunks(
+            str(cfg.summa_exe),
+            current_run_config,
+            gru_chunks,
+            num_workers=cfg.num_workers,
+            run_suffix=run_suffix,
+            freq_restart=freq_restart,
+            progress=progress,
+        )
+        merge_gru_outputs(summa_output_dir, gru_chunks)
+    else:
+        run_ensemble(
+            str(cfg.summa_exe),
+            current_run_config,
+            num_workers=cfg.num_workers,
+            run_suffix=run_suffix,
+            freq_restart=freq_restart,
+            progress=progress,
+            log_stdout=True,
+        )
 
     mizuroute_output: str | None = None
     if cfg.mizuroute:
@@ -127,12 +149,35 @@ def _run_summa_deterministic(config: Mapping[str, Any], label: str) -> Path:
             "summa_output_dir": str(summa_output_dir),
             "mizuroute_output": mizuroute_output,
             "evaluation": evaluation_metrics,
+            "gru_chunks": [list(chunk) for chunk in gru_chunks],
         },
         log,
     )
     evaluate_run_safely(run_dir, cfg, run_mode=run_mode, run_log=log)
+    archive_run_safely(run_dir, cfg.archive_model_files, run_log=log)
     log.info("snowda SUMMA deterministic run complete")
     return run_dir
+
+
+def _plan_gru_chunks(
+    cfg: PysummadaConfig, ens_config: Mapping[str, Any], log: logging.Logger
+) -> list[tuple[int, int]]:
+    """``(startGRU, countGRU)`` ranges for this run; empty when chunking is off."""
+    if cfg.gru_chunks == 1:
+        return []
+    (member_config,) = ens_config.values()
+    with netcdf_lock:
+        counts = hru_counts_per_gru(attributes_path(member_config["file_manager"]))
+    n_chunks = resolve_gru_chunk_count(cfg.gru_chunks, cfg.num_workers, len(counts))
+    chunks = balanced_gru_chunks(counts, n_chunks)
+    log.info(
+        "GRU chunks: %s ranges over %s GRUs / %s HRUs (HRUs per range: %s)",
+        len(chunks),
+        len(counts),
+        sum(counts),
+        [sum(counts[start - 1 : start - 1 + count]) for start, count in chunks],
+    )
+    return chunks
 
 
 def _normalize_path(raw: str, base_dir: Path | None, *, allow_relative: bool) -> str:

@@ -18,6 +18,8 @@ summa_log: false
 base_file_manager: /home/x-dcasson/GitRepos/snowda/models/ross_distributed/SUMMA/fileManagerANVILEnsMean.txt
 forcing_file_base: /anvil/projects/x-ees240082/users/dcasson/gpep/yrb/prod_complete/prod_complete/ross_distributed_summa/
 num_ens: 1
+num_workers: 32       # CPUs; run_case.sh requests this many on Anvil
+gru_chunks: auto     # split the GRUs into num_workers SUMMA processes, merged before mizuRoute
 file_manager_dir: /home/x-dcasson/GitRepos/snowda/models/ross_distributed/SUMMA/
 file_list_dir: /home/x-dcasson/GitRepos/snowda/models/ross_distributed/SUMMA/
 summa_args:

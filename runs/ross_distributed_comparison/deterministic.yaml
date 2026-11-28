@@ -18,6 +18,8 @@ summa_log: false
 base_file_manager: /Users/dcasson/GitHub/snowda/models/ross_distributed/SUMMA/fileManagerEnsMean.txt
 forcing_file_base: /Users/dcasson/Data/snowda/summa/ross_distributed/forcing/mean/ross
 num_ens: 1
+num_workers: 8       # CPUs; run_case.sh requests this many on Anvil
+gru_chunks: auto     # split the GRUs into num_workers SUMMA processes, merged before mizuRoute
 file_manager_dir: /Users/dcasson/GitHub/snowda/models/ross_distributed/SUMMA/
 file_list_dir: /Users/dcasson/GitHub/snowda/models/ross_distributed/SUMMA/
 summa_args:

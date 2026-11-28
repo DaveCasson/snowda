@@ -39,6 +39,7 @@ from snowda.core.particle_filter import (
 )
 from snowda.core.swe_assimilation import DatedHruSwe, mapped_swe_by_date
 from snowda.evaluation import evaluate_run_safely
+from snowda.io.run_archive import archive_run_safely
 from snowda.io.fsca_obs import read_fsca_observations
 from snowda.io.summa_ensemble import SummaEnsembleReader, update_file_manager_option
 from snowda.io.summa_fsca import calc_summa_fsca, prepare_summa_fsca_input
@@ -795,6 +796,7 @@ def run_summa_da(config: str | Path | Mapping[str, Any]) -> Path:
         provenance["esp_member_map"] = str(result.run_dir / "esp" / "member_map.json")
     write_provenance(result.run_dir, provenance, result.log)
     evaluate_run_safely(result.run_dir, cfg, run_mode=run_mode, run_log=result.log)
+    archive_run_safely(result.run_dir, cfg.archive_model_files, run_log=result.log)
     result.log.info("snowda SUMMA DA run complete")
     return result.run_dir
 

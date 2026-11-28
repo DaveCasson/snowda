@@ -8,6 +8,7 @@ from snowda.config.loader import config_label
 from snowda.config.pysummada import load_pysummada_config, validate_historic_da_config
 from snowda.config.run_modes import check_run_mode, historic_da_mode
 from snowda.evaluation import evaluate_run_safely
+from snowda.io.run_archive import archive_run_safely
 from snowda.workflows.run_summa_da import (
     assimilation_provenance,
     run_summa_assimilation,
@@ -37,6 +38,7 @@ def run_summa_historic_da(config: str | Path | Mapping[str, Any]) -> Path:
         result.log,
     )
     evaluate_run_safely(result.run_dir, cfg, run_mode=run_mode, run_log=result.log)
+    archive_run_safely(result.run_dir, cfg.archive_model_files, run_log=result.log)
     result.log.info("snowda SUMMA historic DA run complete")
     return result.run_dir
 

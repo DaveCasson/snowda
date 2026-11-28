@@ -21,6 +21,7 @@ from snowda.core.esp_sampling import (
     write_post_da_catalog,
 )
 from snowda.evaluation import evaluate_run_safely
+from snowda.io.run_archive import archive_run_safely
 from snowda.workflows.esp import (
     balanced_trigger_dates,
     resolve_esp_trigger_dates,
@@ -269,6 +270,7 @@ def run_summa_esp(config: str | Path | Mapping[str, Any]) -> Path:
         log,
     )
     evaluate_run_safely(run_dir, cfg, run_mode=run_mode, run_log=log)
+    archive_run_safely(run_dir, cfg.archive_model_files, run_log=log)
     log.info("snowda SUMMA ESP run complete")
     return run_dir
 

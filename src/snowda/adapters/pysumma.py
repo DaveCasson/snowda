@@ -332,6 +332,82 @@ def run_ensemble(
     return summary
 
 
+def run_gru_chunks(
+    summa_exe: str,
+    ens_config: Dict[str, Dict[str, str]],
+    chunks: list[tuple[int, int]],
+    *,
+    num_workers: int,
+    run_option: str = "local",
+    run_suffix: Optional[str] = None,
+    freq_restart: str = "e",
+    progress: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Run one SUMMA member as several ``summa.exe -g start count`` processes.
+
+    ``chunks`` holds ``(startGRU, countGRU)`` ranges (1-based). Each range is
+    its own process in the same thread pool ``run_ensemble`` uses, reading
+    the member's file manager as written to disk. SUMMA adds
+    ``_G{start}-{end}`` to each output name; ``merge_gru_outputs`` joins them.
+    Raises when any range fails.
+    """
+    if len(ens_config) != 1:
+        raise ValueError(f"GRU chunking runs one member; got {len(ens_config)}.")
+    ps = _require_pysumma()
+    (member, config), = ens_config.items()
+    workers = max(1, min(num_workers, len(chunks)))
+    log.info(
+        "SUMMA member %s starting as %s GRU ranges, %s workers, suffix %s",
+        member,
+        len(chunks),
+        workers,
+        run_suffix,
+    )
+    base_kwargs: Dict[str, Any] = {
+        "run_option": run_option,
+        "run_suffix": run_suffix,
+        "freq_restart": freq_restart,
+        "write_config": False,
+        "write_manager": False,
+    }
+    if progress is not None:
+        base_kwargs["progress"] = progress
+    tasks: Dict[str, tuple[Any, Dict[str, Any]]] = {}
+    for start, count in chunks:
+        name = f"{member} G{start}-{start + count - 1}"
+        simulation = _prepare_simulation(
+            ps, summa_exe, config, write_config=False, write_manager=False
+        )
+        tasks[name] = (simulation, {**base_kwargs, "startGRU": start, "countGRU": count})
+    failed: list[str] = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {
+            pool.submit(_run_prepared_simulation, name, simulation, kwargs): name
+            for name, (simulation, kwargs) in tasks.items()
+        }
+        for done, future in enumerate(as_completed(futures), start=1):
+            name = futures[future]
+            future.result()
+            simulation = tasks[name][0]
+            if getattr(simulation, "status", None) == "Success":
+                log.info("SUMMA %s complete (%s/%s)", name, done, len(tasks))
+            else:
+                failed.append(name)
+                stdout = getattr(simulation, "stdout", "") or ""
+                stderr = getattr(simulation, "stderr", "") or ""
+                log.error(
+                    "SUMMA %s failed (%s/%s)\n%s\n%s",
+                    name,
+                    done,
+                    len(tasks),
+                    stdout[-2000:],
+                    stderr[-1000:],
+                )
+    if failed:
+        raise RuntimeError(f"SUMMA GRU ranges failed: {', '.join(sorted(failed))}")
+    return {name: simulation for name, (simulation, _) in tasks.items()}
+
+
 class _RelativeForcingOption:
     """Stand-in whose text is the forcing path relative to ``forcingPath``."""
 

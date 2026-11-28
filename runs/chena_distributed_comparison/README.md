@@ -21,6 +21,13 @@ cd shell_scripts
 
 Results are copied to `outputs/chena_distributed_comparison/<case_name>/`.
 
+`deterministic.yaml` sets `gru_chunks: auto`: its one SUMMA member runs as
+`num_workers` processes (`summa.exe -g start count`), each over a contiguous
+GRU range with about the same number of HRUs. The range outputs are merged
+into one `summa/<member>_<date>_timestep.nc` before mizuRoute. Restarts stay
+one file per range (`..._G<start>-<end>.nc`). `run_case.sh` asks for
+`num_workers` CPUs. Ensemble configs do not accept `gru_chunks`.
+
 ## Model files
 
 `models/chena_distributed/` follows the `models/ross_lumped` layout:

@@ -13,6 +13,7 @@ from snowda.config.pysummada import (
 )
 from snowda.config.run_modes import HISTORIC_ENSEMBLE, check_run_mode
 from snowda.evaluation import evaluate_run_safely
+from snowda.io.run_archive import archive_run_safely
 from snowda.workflows.summa_common import (
     apply_run_time,
     prepare_ensemble,
@@ -103,6 +104,7 @@ def run_summa_historic(config: str | Path | Mapping[str, Any]) -> Path:
     )
     if routed:
         evaluate_run_safely(run_dir, cfg, run_mode=run_mode, run_log=log)
+    archive_run_safely(run_dir, cfg.archive_model_files, run_log=log)
     log.info("snowda SUMMA historic run complete")
     return run_dir
 

@@ -114,7 +114,10 @@ def _write_member_restarts(ens_config: dict, when: datetime) -> None:
 def test_run_summa_esp_writes_da_segment_suffixes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    config_file = _build_config(tmp_path, extra=_esp_dates())
+    # The assertions read intermediate states, so keep them unarchived.
+    config_file = _build_config(
+        tmp_path, extra={**_esp_dates(), "archive_model_files": False}
+    )
     calls: list[dict] = []
 
     def fake_run_ensemble(_exe, ens_config, **kwargs):
@@ -205,6 +208,7 @@ def test_run_summa_esp_routes_open_loop_when_mizuroute_is_set(
         "case_name": "Ross",
         "restart_write": "monthly",
     }
+    extra["archive_model_files"] = False  # assertions read intermediate states
     config_file = _build_config(tmp_path, extra=extra)
     routed: list[tuple[datetime, datetime, bool]] = []
 

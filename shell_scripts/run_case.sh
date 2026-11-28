@@ -16,8 +16,10 @@
 #   ./run_case.sh --dry-run ../runs/*_comparison_anvil/*.yaml      # every model
 #
 # Each job asks for as many CPUs as `num_workers` in its YAML (at least 4),
-# so keep `num_workers` equal to `num_ens`. Anvil's shared partition gives
-# about 1.9 GB of memory per CPU.
+# or `gru_chunks` when that is a larger number. Keep `num_workers` equal to
+# `num_ens` for ensembles. A deterministic run with `gru_chunks: auto` splits
+# its GRUs into `num_workers` SUMMA processes, so set `num_workers` to the CPUs
+# it should use. Anvil's shared partition gives about 1.9 GB of memory per CPU.
 #
 # When a run finishes, its evaluation/ folder, provenance.json and
 # config.resolved.json are copied to $SNOWDA_RESULTS/<case_name>/<run folder>.
@@ -61,6 +63,10 @@ if [[ -z "${SLURM_JOB_ID:-}" ]]; then
     fi
     CPUS="$(yaml_value "$CONFIG" num_workers)"
     CPUS="${CPUS:-$MIN_CPUS}"
+    CHUNKS="$(yaml_value "$CONFIG" gru_chunks)"
+    if [[ "$CHUNKS" =~ ^[0-9]+$ ]] && (( CHUNKS > CPUS )); then
+      CPUS=$CHUNKS
+    fi
     if (( CPUS < MIN_CPUS )); then
       CPUS=$MIN_CPUS
     fi
@@ -97,6 +103,9 @@ which python
 export OMP_NUM_THREADS=1
 export MKL_NUM_THREADS=1
 export OPENBLAS_NUM_THREADS=1
+# Several SUMMA processes read the same forcing NetCDF files at once. HDF5 file
+# locks on the parallel file systems hang or fail those opens.
+export HDF5_USE_FILE_LOCKING=FALSE
 export MPLBACKEND=Agg
 
 cd "$REPO/src"

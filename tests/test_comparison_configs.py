@@ -141,6 +141,10 @@ def _shared_settings(cfg: dict) -> dict:
     shared = _without_paths(cfg)
     for key in _PER_MODEL_KEYS:
         shared.pop(key, None)
+    # GRU chunking only changes how many CPUs a run uses, not its results,
+    # and the right count follows each model's GRU count.
+    if shared.pop("gru_chunks", None) is not None:
+        shared.pop("num_workers", None)
     for block in (shared, shared.get("esp", {})):
         if isinstance(block.get("mizuroute"), dict):
             block["mizuroute"].pop("case_name", None)
