@@ -31,6 +31,20 @@ measured from the data:
 factor of sqrt(2) of the quadrature form and equal to it away from the
 crossover.
 
+Daily stations and distributed models (``--at-dates``). A daily station
+(SNOTEL) has no survey campaigns, and the filter uses only its sample
+nearest each assimilation date. ``--at-dates`` reduces every station to
+those samples first, as ``snowda.core.swe_assimilation`` does, and treats
+each assimilation date as one campaign. When the stations sit in different
+HRUs, each is compared with its own HRU, so the model error is no longer
+common to a campaign and step 2 includes the part of it that differs
+between HRUs: read step 2 as an upper bound. The bounds that still hold are
+
+- lower: ``sigma_local`` from collocated pairs (``--pair``, repeatable),
+  fitted as ``(a * SWE)^2 + b^2`` over all pairs. It has instrument,
+  within-site and mapping error, but no error shared by the pair.
+- upper: sd(d) per station, which is ``sqrt(sigma_o^2 + sigma_m^2)``.
+
 With one station, ``sigma_o`` and ``sigma_m`` cannot be separated; the
 script reports sd(d) and splits it only when ``--sigma-o`` is given.
 ``--model-nc`` must be the run whose SWE is ``swe_model`` in the file.
@@ -40,6 +54,11 @@ Run from the repository root:
 
     python scripts/swe_error_budget.py data/obs_qm/ross_yukon_swe_model_equivalent.nc \
         --exclude 09BA-SC02 --pair 09BA-SC02A 09BA-SC02B
+
+    python scripts/swe_error_budget.py data/obs_qm/chena_dist_swe_model_equivalent.nc \
+        --at-dates --months 3 4 5 --window-days 7 \
+        --pair 948:AK:SNTL 46Q01:AK:SNOW --pair 949:AK:SNTL 45Q02:AK:SNOW \
+        --pair 950:AK:SNTL 46P01:AK:SNOW --pair 951:AK:SNTL 45P03:AK:SNOW
 
     python scripts/swe_error_budget.py outputs/obs_qm/ross_yukon_swe_model_equivalent.nc \
         --sigma-o 35 --window-days 7 --model-nc \
@@ -99,6 +118,64 @@ def assign_campaigns(samples: pd.DataFrame, max_gap_days: int = 5) -> pd.DataFra
     return out.groupby(["campaign", "station_id"], as_index=False).agg(
         time=("time", "mean"), z=("z", "mean"), model=("model", "mean"), d=("d", "mean")
     )
+
+
+def samples_at_dates(
+    samples: pd.DataFrame, dates: Sequence[pd.Timestamp], window_days: int
+) -> pd.DataFrame:
+    """One sample per station per assimilation date; the date is the campaign.
+
+    The rule of ``snowda.core.swe_assimilation._assign_samples``: a sample
+    belongs to the nearest date within ``window_days`` (ties to the earlier
+    date), and a station keeps only its sample nearest that date (ties to
+    the earlier sample).
+    """
+    ordered = pd.DatetimeIndex(sorted(pd.Timestamp(d) for d in dates))
+    if ordered.empty:
+        raise ValueError("No assimilation dates.")
+    times = pd.DatetimeIndex(samples["time"])
+    after = np.clip(np.searchsorted(ordered, times, side="left"), 0, len(ordered) - 1)
+    before = np.clip(after - 1, 0, len(ordered) - 1)
+    gap_after = np.abs(times - ordered[after])
+    gap_before = np.abs(times - ordered[before])
+    use_before = gap_before <= gap_after
+    nearest = np.where(use_before, before, after)
+    gap = np.where(use_before, gap_before, gap_after)
+    out = samples.assign(campaign=ordered[nearest], gap=gap)
+    out = out[out["gap"] <= pd.Timedelta(days=window_days)]
+    out = out.sort_values(["campaign", "station_id", "gap", "time"])
+    out = out.drop_duplicates(["campaign", "station_id"], keep="first")
+    columns = ["campaign", "station_id", "time", "z", "model", "d"]
+    return out[columns].reset_index(drop=True)
+
+
+def pooled_pair_error(
+    per_station: pd.DataFrame, pairs: Sequence[Sequence[str]]
+) -> tuple[float, float, float, int]:
+    """Pooled ``sigma_local`` over collocated pairs, and its ``(a, b)`` fit.
+
+    For each pair and shared campaign, ``(d_A - d_B)^2 / 2`` is one estimate
+    of the local error variance at the pair's mean SWE, after removing the
+    pair's mean difference. Returns pooled sigma, ``a``, ``b`` and the count.
+    """
+    wide_d = per_station.pivot_table(index="campaign", columns="station_id", values="d")
+    wide_z = per_station.pivot_table(index="campaign", columns="station_id", values="z")
+    variances, levels = [], []
+    for first, second in pairs:
+        if first not in wide_d or second not in wide_d:
+            continue
+        diff = (wide_d[first] - wide_d[second]).dropna()
+        if len(diff) < 2:
+            continue
+        scale = len(diff) / (len(diff) - 1)  # the mean difference was estimated
+        variances.append(scale * np.square(diff - diff.mean()) / 2.0)
+        levels.append(wide_z.loc[diff.index, [first, second]].mean(axis=1).abs())
+    if not variances:
+        raise ValueError("No pair has two shared campaigns.")
+    variance = pd.concat(variances).to_numpy(dtype=float)
+    level = pd.concat(levels).to_numpy(dtype=float)
+    relative, floor = fit_relative_and_floor(level, variance, np.ones_like(variance))
+    return float(np.sqrt(variance.mean())), relative, floor, int(variance.size)
 
 
 def campaign_spread(per_station: pd.DataFrame) -> pd.DataFrame:
@@ -260,7 +337,18 @@ def main(argv: list[str] | None = None) -> None:
         "--exclude", nargs="*", default=[], help="station ids to leave out"
     )
     parser.add_argument(
-        "--pair", nargs=2, metavar=("A", "B"), help="collocated station pair"
+        "--pair",
+        nargs=2,
+        action="append",
+        metavar=("A", "B"),
+        help="collocated station pair; repeat for several pairs",
+    )
+    parser.add_argument(
+        "--at-dates",
+        action="store_true",
+        help="keep each station's sample nearest each assimilation date "
+        "(--dates or the 1st of --months, within --window-days); needed for "
+        "daily stations",
     )
     parser.add_argument("--campaign-gap-days", type=int, default=5)
     parser.add_argument("--model-nc", help="daily model SWE for the timing term")
@@ -283,7 +371,19 @@ def main(argv: list[str] | None = None) -> None:
 
     frame = _load_frame(args.mapped_nc)
     samples = innovations(frame)
-    per_station_all = assign_campaigns(samples, args.campaign_gap_days)
+    if args.at_dates:
+        years = range(samples["time"].min().year, samples["time"].max().year + 1)
+        dates = list(pd.to_datetime(args.dates)) or [
+            pd.Timestamp(year, month, 1) for year in years for month in args.months
+        ]
+        per_station_all = samples_at_dates(samples, dates, args.window_days)
+        samples = per_station_all
+        print(
+            f"Using each station's sample nearest {len(dates)} assimilation dates "
+            f"(+/-{args.window_days} days): {len(samples)} samples\n"
+        )
+    else:
+        per_station_all = assign_campaigns(samples, args.campaign_gap_days)
     per_station = per_station_all[~per_station_all["station_id"].isin(args.exclude)]
 
     print("1. Innovation d = model-equivalent - model, by station (kg m-2)")
@@ -293,6 +393,7 @@ def main(argv: list[str] | None = None) -> None:
             {
                 "n": by_station.size(),
                 "bias": by_station.mean(),
+                "sd": by_station.std(ddof=1),
                 "rms": np.sqrt(by_station.apply(lambda x: np.mean(x**2))),
             }
         )
@@ -336,19 +437,34 @@ def main(argv: list[str] | None = None) -> None:
                 "Read the bands, not a and b."
             )
 
-    if args.pair and fit is not None:
+    for pair in args.pair or []:
+        if fit is None:
+            break
         try:
-            local, n_pair = pair_error(per_station_all, *args.pair)
+            local, n_pair = pair_error(per_station_all, *pair)
             repr_var = fit.pooled_sigma**2 - local**2
-            print(
-                f"\n3. Local error from {args.pair[0]} / {args.pair[1]} ({n_pair} campaigns)"
-            )
+            print(f"\n3. Local error from {pair[0]} / {pair[1]} ({n_pair} campaigns)")
             print(f"   sigma_local           {local:6.1f} kg m-2")
             print(
                 f"   representativeness    {np.sqrt(max(repr_var, 0.0)):6.1f} kg m-2 (pooled, by difference)"
             )
         except ValueError as error:
             print(f"\n3. Pair skipped: {error}")
+    if args.pair and len(args.pair) > 1:
+        try:
+            pooled, relative, floor, n_pooled = pooled_pair_error(
+                per_station_all, args.pair
+            )
+            print(f"\n3b. Local error pooled over {len(args.pair)} pairs ({n_pooled} values)")
+            print(f"   pooled sigma_local    {pooled:6.1f} kg m-2")
+            print(f"   fit relative a        {relative:6.3f}")
+            print(f"   fit floor b           {floor:6.1f} kg m-2")
+            print(
+                "   One station: sigma_o >= this. Two averaged in an HRU: "
+                "divide by sqrt(2), then add what the pair shares."
+            )
+        except ValueError as error:
+            print(f"\n3b. Pooled pairs skipped: {error}")
 
     if fit is not None:
         sigma_o2 = np.square(fit.relative * table["mean_z"].abs()) + fit.floor**2

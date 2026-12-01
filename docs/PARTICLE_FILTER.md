@@ -23,11 +23,80 @@ log L_i = -0.5 * sum_over_HRUs ((x_i - z) / sigma)^2
 ```
 
 - SWE: `sigma = max(swe_relative_uncertainty * |z|, swe_sigma_floor)` on each HRU, in kg m-2.
-  The documented settings are 10 % and 5 kg m-2.
+  The values are estimated for each basin's stations (§4).
 - fSCA (SUMMA): `sigma = fsca_sigma`, one standard deviation in 0–1 fSCA units. It is required in
   `fsca_only` mode. Snow5 uses `z_var`, a variance.
 
 A particle with a non-finite prediction on an observed HRU gets `log L = -inf`, so its weight is 0.
+
+### One set of weights for the catchment
+
+snowda keeps **one weight vector per date for the whole catchment**. The log-likelihoods of all
+observed HRUs are **summed** (the likelihoods are multiplied), as in the equation above. A member
+scores well only if it fits every station. Resampling copies a member's whole catchment state, so
+every HRU keeps one coherent forcing scenario. snowda does not localize weights and does not run a
+spatial particle filter. `docs/SPATIAL_PARTICLE_FILTER.md` describes the spatial filter of Cantet
+et al. (2019) and Odry et al. (2022) and explains why snowda does not use it.
+
+**Why one set of weights**
+
+- **It is the exact update.** For an ensemble of whole-catchment trajectories, weighting each member
+  by the joint likelihood of all observations is the bootstrap filter's Bayesian update.
+  Localization is an approximation, added only when the weights collapse.
+- **Collapse depends on how informative the observations are, not on how many HRUs there are.**
+  The ensemble size needed grows with the variance of the log-likelihood, roughly the number of
+  effectively independent observations (Snyder et al. 2008). A few stations, about 50 members and
+  tempering (§3) keep this under control. Cluzet et al. (2021) used the same remedy, iterative
+  inflation of observation error, in CrocO's variant without localization.
+- **The forcing ensemble carries station information to HRUs without stations.** A member that fits
+  the stations is kept everywhere, so this only works when each member's forcing errors are
+  spatially coherent. "In the absence of correlation, no information can be transferred" (Cluzet et
+  al. 2022). snowda's forcing ensemble (GPEP; Casson et al. 2026) samples residuals from spatially
+  correlated random fields, as GMET does (Newman et al. 2015). snowda therefore adds no perturbations
+  of its own: weighting chooses among equally likely forcing scenarios.
+- **The scale is right.** Over a 10-year snow-depth network, Cluzet et al. (2022) found 35–50 km
+  localization radii slightly better than assimilating everything together over the Alps and
+  Pyrenees (300 km). A single catchment is about the size of their best radius.
+- **There is precedent.** Slater and Clark (2006) and Huang et al. (2017) drive Snow-17 with a
+  probabilistic, station-based forcing ensemble and make one basin-wide update from SNOTEL.
+
+**Why a sum, not a mean**
+
+| Combination | Meaning | Use |
+| --- | --- | --- |
+| Sum of `log L` over stations | Fits station A **and** station B | snowda's choice; exact if station errors are independent |
+| Mean error, then likelihood | Fits the average | No. Errors of opposite sign cancel, so +50 and −50 mm scores as perfect |
+| Mean of `L` | Fits A **or** B | No. A mixture, not a joint update |
+| Mean of `log L` | Sum divided by the number of stations | Only as a fixed form of tempering, `beta = 1 / n_stations` |
+
+Errors at different stations may be correlated, for example representativeness errors that share a
+cause. The sum then counts the same evidence more than once and the weights collapse too far. The
+remedies, in order of preference:
+
+1. Widen `sigma` to include the representativeness error between a point and its HRU.
+2. Use tempering (§3). A `beta` that stays well below 1 is the warning sign.
+3. Use a full observation covariance across stations, `log L = -0.5 * rᵀ R⁻¹ r`. This is not
+   implemented.
+
+**Conditions to check for each catchment**
+
+1. **Ensemble correlation.** In the open loop, SWE at each station's HRU should correlate with SWE
+   at the other HRUs. Where it does not, stations cannot inform those HRUs.
+2. **Leave one site out.** Weight with every site but one, and compare the held-out site with
+   the open loop. Hold out a whole site: a SNOTEL and the snow course beside it are not
+   independent of each other.
+3. **Site agreement.** Weight with each site alone. Sites that favour very different members
+   point to errors within the catchment that one set of weights cannot correct.
+4. **Spread and `sigma`.** Forcing-only spread tends to be too narrow (Huang et al. 2017; Sun and
+   Margulis 2026). Check that the mean squared innovation is close to `sigma²` plus the ensemble
+   variance, and check rank histograms with observation noise added to the members. `beta` (§3)
+   is not a test of `sigma` on its own: several informative sites lower it even when `sigma` is
+   right.
+5. **Streamflow.** The weighted melt-season volume should score no worse than the open loop.
+
+Under SIS these checks need one run. Member states never change, so the weights for any subset of
+stations are replayed from that run's `assimilation/` files (`snowda.evaluation.replay`).
+`notebooks/results_processing/catchment_weights_diagnostics.ipynb` does all five.
 
 ### Weights carry forward between dates
 
@@ -51,8 +120,11 @@ vector. Laugh tests check this equivalence. Three things define that observation
 - **Observation window.** A station sample is used only if it falls within
   `±obs_window_days` of an assimilation date. It goes to the nearest such date and is used
   once. Samples outside every window are dropped.
-- **Date-assigned values.** Each date's observation is the HRU mean of its samples, compared
-  with modelled SWE on the assimilation date, not at each sample's own time.
+- **One sample per station.** Of a station's samples in a date's window, only the one nearest
+  the date is used (the earlier one on a tie). A daily SNOTEL station therefore counts once,
+  with its value on the date, and is not averaged over the window.
+- **Date-assigned values.** Each date's observation is the HRU mean of its stations' samples,
+  compared with modelled SWE on the assimilation date, not at each sample's own time.
 - **Smoother window.** By default, weights accumulate from the start of the run. With
   `season_start_month` set, the weights reset to equal before the first update of each new
   season. Each season's weights then use only that season's observations, which matches
@@ -192,8 +264,42 @@ season_start_month: 10   # optional; weights reset to equal at the first update 
 
 assimilation:
   swe_relative_uncertainty: 0.10   # one standard deviation, fraction of |observed SWE|
-  swe_sigma_floor: 5               # kg m-2
+  swe_sigma_floor: 26              # kg m-2
 ```
+
+### Observation error by basin
+
+`scripts/swe_error_budget.py` estimates `sigma` from the mapped observation file. The error is
+that of a model-equivalent value on its HRU: instrument, point-to-HRU representativeness and
+quantile-mapping error.
+
+| Basin | Relative | Floor (kg m-2) | Basis |
+| --- | --- | --- | --- |
+| Ross lumped | 0.15 | 37 | Spread of innovations across snow courses within a survey campaign. Every course is compared with the same lumped state, so model error cancels. |
+| Chena lumped | 0.10 | 20 | Error of the station mean, between the bounds below (11 and 27.5 kg m-2). Above the lower bound to allow for errors the sites share. |
+| Chena distributed | 0.10 | 26 | Four collocated SNOTEL and snow-course pairs, each sharing an HRU (384 date pairs, 1 March to 1 May). Pooled local error 29 kg m-2; fit `a = 0.10`, `b = 26`. |
+
+The Chena value is a **lower bound** for one station. A pair shares its HRU and its model value,
+so their difference holds instrument, within-site and mapping error, but not the error the pair
+shares (representativeness of the site for its HRU). The upper bound is the standard deviation of
+the innovation against the mapping reference run, 32 to 67 kg m-2 by station, which also holds
+model error. The value sits at the bottom of that range because most HRUs average two stations,
+which halves the local variance and leaves room for the shared part. Mapped SWE on these HRUs
+averages 50 to 130 kg m-2, so the floor applies on most dates. Confirm or change the value with
+the innovation check in the diagnostics notebook once ensemble output exists.
+
+On a lumped model every station is on the one HRU, so the filter compares the **mean** of the
+stations on a date with lumped SWE: one observation, not a sum over stations. Its error is that of
+the mean, not of one station. For Chena lumped (ten stations, five sites, one to ten stations per
+date, nine on a typical date) the campaign method gives `sigma_o` = 31 kg m-2 per station (fit
+`a = 0.16`, `b = 25`) and a within-site local error of 26. Treating sites as independent, the
+error of the mean is about 11 kg m-2 (range 11 to 18 by date): a lower bound. The standard
+deviation of the station-mean innovation, 27.5 kg m-2, is the upper bound. The Ross values give
+37, above that range, so they are too wide here. The filter uses one `sigma` whatever the number of
+stations on a date.
+
+The campaign method does not carry over to a distributed model: each station is compared with its
+own HRU, so model error is not common to a campaign. Use `--at-dates` and `--pair` there.
 
 ## 5. Diagnostics
 
@@ -210,7 +316,11 @@ PF update 2014-03-01: beta 0.504, N_eff 15.0 of 50, resampled True, 21 unique do
   tempering.
 - `assimilation/updates.csv` has one row per SWE date (`n_eff`, `tempering_beta`,
   `season_reset`, `resampled`), and `assimilation/<date>_swe_particles.csv` holds each member's
-  SWE at that date.
+  SWE on each observed HRU at that date. `assimilation/<date>_swe_obs.csv` holds every station
+  sample used.
+- `snowda.evaluation.replay` recomputes SIS weights from those two files for any subset of
+  stations (`replay_weights`) and scores held-out sites (`leave_group_out_scores`). It is not
+  valid for a run that resampled.
 - The weighted streamflow is not written during the run. SIS never changes member traces, so
   the evaluation step applies the filter weights to the routed historic ensemble and writes the
   weighted mean and 10/25/50/75/90 % weighted quantiles to `evaluation/historic/series.nc`. A
@@ -249,6 +359,14 @@ Run them with `python -m laugh_tests`.
   forcing. Perturbing precipitation per particle (Magnusson et al. 2017) with Liu–West jitter of the
   multiplier (Liu and West 2001) is the next step if impoverishment persists.
 - Snow5 fSCA still defaults `z_var` to 1.0, which is too wide for a quantity in [0, 1].
+- The SWE observations are quantile mapped to the climatology of one run forced by the
+  ensemble-mean forcing, and the filter compares them with members. If the members' climatology
+  differs from that run's, the observations carry a constant offset. The diagnostics notebook
+  checks this (section 2). On Chena the mapping changes the values a great deal (Upper Chena:
+  observed mean 157 to 176 kg m-2 on assimilation dates, mapped 51 to 55), so the check matters.
+- One set of weights for the catchment (§1) chooses whole forcing scenarios. It cannot correct an
+  error in one part of the catchment differently from another. Station errors are assumed
+  independent. A full observation covariance across stations is not implemented.
 
 ## References
 
@@ -258,11 +376,24 @@ Run them with `python -m laugh_tests`.
 - Arulampalam, M. S., Maskell, S., Gordon, N., and Clapp, T. (2002). A tutorial on particle filters
   for online nonlinear/non-Gaussian Bayesian tracking. *IEEE Trans. Signal Process.* 50(2):174–188.
   doi:10.1109/78.978374
+- Cantet, P., Boucher, M.-A., Lachance-Cloutier, S., Turcotte, R., and Fortin, V. (2019). Using a
+  particle filter to estimate the spatial distribution of the snowpack water equivalent.
+  *J. Hydrometeorol.* 20(4):577–594. doi:10.1175/JHM-D-18-0140.1
+- Casson, D. R., Tang, G., Vásquez, N., Wood, A. W., and Clark, M. P. (2026). Propagating
+  meteorological uncertainty in physically based mountain snow modeling. *The Cryosphere*
+  20:5895–5940. doi:10.5194/tc-20-5895-2026
 - Cluzet, B., Lafaysse, M., Cosme, E., Albergel, C., Meunier, L.-F., and Dumont, M. (2021).
   CrocO_v1.0: a particle filter to assimilate snowpack observations in a spatialised framework.
   *Geosci. Model Dev.* 14:1595–1614. doi:10.5194/gmd-14-1595-2021
+- Cluzet, B., Lafaysse, M., Deschamps-Berger, C., Vernay, M., and Dumont, M. (2022). Propagating
+  information from snow observations with CrocO ensemble data assimilation system: a 10-years case
+  study over a snow depth observation network. *The Cryosphere* 16:1281–1298.
+  doi:10.5194/tc-16-1281-2022
 - Doucet, A., and Johansen, A. M. (2011). A tutorial on particle filtering and smoothing: fifteen
   years later. In *The Oxford Handbook of Nonlinear Filtering*. Oxford University Press.
+- Huang, C., Newman, A. J., Clark, M. P., Wood, A. W., and Zheng, X. (2017). Evaluation of snow data
+  assimilation using the ensemble Kalman filter for seasonal streamflow prediction in the western
+  United States. *Hydrol. Earth Syst. Sci.* 21:635–650. doi:10.5194/hess-21-635-2017
 - Kitagawa, G. (1996). Monte Carlo filter and smoother for non-Gaussian nonlinear state space
   models. *J. Comput. Graph. Stat.* 5(1):1–25. doi:10.1080/10618600.1996.10474692
 - Liu, J., and West, M. (2001). Combined parameter and state estimation in simulation-based
@@ -274,3 +405,16 @@ Run them with `python -m laugh_tests`.
 - Margulis, S. A., Girotto, M., Cortés, G., and Durand, M. (2015). A particle batch smoother
   approach to snow water equivalent estimation. *J. Hydrometeorol.* 16(4):1752–1772.
   doi:10.1175/JHM-D-14-0177.1
+- Newman, A. J., Clark, M. P., Craig, J., Nijssen, B., Wood, A., Gutmann, E., Mizukami, N.,
+  Brekke, L., and Arnold, J. R. (2015). Gridded ensemble precipitation and temperature estimates for
+  the contiguous United States. *J. Hydrometeorol.* 16(6):2481–2500. doi:10.1175/JHM-D-15-0026.1
+- Odry, J., Boucher, M.-A., Lachance-Cloutier, S., Turcotte, R., and St-Louis, P.-Y. (2022).
+  Large-scale snow data assimilation using a spatialized particle filter: recovering the spatial
+  structure of the particles. *The Cryosphere* 16:3489–3506. doi:10.5194/tc-16-3489-2022
+- Slater, A. G., and Clark, M. P. (2006). Snow data assimilation via an ensemble Kalman filter.
+  *J. Hydrometeorol.* 7(3):478–493. doi:10.1175/JHM505.1
+- Snyder, C., Bengtsson, T., Bickel, P., and Anderson, J. (2008). Obstacles to high-dimensional
+  particle filtering. *Mon. Weather Rev.* 136(12):4629–4640. doi:10.1175/2008MWR2529.1
+- Sun, H., and Margulis, S. A. (2026). Assessing the impact of meteorological forcing and its
+  uncertainty on snow modeling and reanalysis. *The Cryosphere* 20:3345–3367.
+  doi:10.5194/tc-20-3345-2026

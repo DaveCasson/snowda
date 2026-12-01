@@ -63,12 +63,15 @@ def _assign_samples(
     *,
     included_stations: set[str] | None = None,
 ) -> dict[datetime, list[SweSample]]:
-    """Assign usable samples to the nearest assimilation date.
+    """Assign one usable sample per station to each assimilation date.
 
     A sample is usable when ``flags`` is 0 (mapped) or 1 (observed zero) and
-    the value is finite. It is kept when it falls within ``window_days`` of a
-    date. A sample inside two windows is assigned only to the nearest date.
-    Equal distances use the earlier date. Stations outside
+    the value is finite. It is a candidate when it falls within
+    ``window_days`` of a date. A sample inside two windows belongs only to
+    the nearest date; equal distances use the earlier date. Of a station's
+    candidates for a date, only the one nearest that date is kept; equal
+    distances use the earlier sample. A daily station therefore counts once,
+    like a snow course, and is not averaged over the window. Stations outside
     ``included_stations`` are ignored when that set is provided.
     """
     if window_days < 0:
@@ -88,7 +91,9 @@ def _assign_samples(
         )
     ordered_dates = sorted(dates)
     window = timedelta(days=window_days)
-    assigned: dict[datetime, list[SweSample]] = {date: [] for date in ordered_dates}
+    nearest_sample: dict[datetime, dict[str, SweSample]] = {
+        date: {} for date in ordered_dates
+    }
 
     for time_index, obs_stamp in enumerate(times):
         for station_index, station_id in enumerate(stations):
@@ -106,10 +111,15 @@ def _assign_samples(
             if not candidates:
                 continue
             nearest = min(candidates, key=lambda date: (abs(obs_stamp - date), date))
-            assigned[nearest].append(
-                SweSample(time=obs_stamp, station_id=station_id, value=value)
-            )
-    return assigned
+            kept = nearest_sample[nearest].get(station_id)
+            if kept is None or (abs(obs_stamp - nearest), obs_stamp) < (
+                abs(kept.time - nearest),
+                kept.time,
+            ):
+                nearest_sample[nearest][station_id] = SweSample(
+                    time=obs_stamp, station_id=station_id, value=value
+                )
+    return {date: list(samples.values()) for date, samples in nearest_sample.items()}
 
 
 def mapped_swe_by_date(
@@ -123,9 +133,11 @@ def mapped_swe_by_date(
 ) -> dict[datetime, DatedHruSwe]:
     """Average usable SWE for each HRU named in ``station_to_hru``.
 
-    Stations absent from the map are ignored. Several stations may share one
-    HRU; their samples on a date are averaged. An HRU with no usable sample
-    on a date is omitted from that date.
+    Stations absent from the map are ignored. Each station gives one sample
+    per date, the one nearest that date (``_assign_samples``). Several
+    stations may share one HRU; their samples are averaged, so each station
+    has the same influence. An HRU with no usable sample on a date is omitted
+    from that date.
     """
     if not station_to_hru:
         raise ValueError("station_to_hru must name at least one station.")

@@ -167,6 +167,24 @@ def test_swe_assimilation_routes_from_esp_mizuroute(
     assert list(particles.columns) == ["hru", "time", "001"]
     assert particles["001"].iloc[0] == pytest.approx(12.0)
     assert not (run_dir / "assimilation" / "sis_weighted_streamflow.csv").exists()
+    # The files the run wrote are enough to recompute its weights offline.
+    from snowda.evaluation.replay import (
+        hru_observations,
+        load_assimilation_record,
+        replay_weights,
+    )
+
+    record = load_assimilation_record(run_dir)
+    replayed, _ = replay_weights(
+        record.particles,
+        hru_observations(record.samples),
+        relative_uncertainty=0.10,
+        sigma_floor=5,
+    )
+    written = pd.read_csv(
+        run_dir / "assimilation" / "2014_03_01_swe_weights.csv", index_col=0
+    )
+    np.testing.assert_allclose(replayed.to_numpy(), written.to_numpy())
 
 
 def test_weighted_ensemble_summary_uses_weights() -> None:

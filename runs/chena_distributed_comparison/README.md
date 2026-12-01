@@ -52,9 +52,14 @@ one file per range (`..._G<start>-<end>.nc`). `run_case.sh` asks for
   and `/anvil/projects/x-ees240082/users/dcasson/gpep/yrb/prod_complete/prod_complete/chena_distributed_summa/` on Anvil, each with one value per
   `hruId` in `SUMMA/attributes.nc` (142 HRUs). Only ERA5 for 2010 to 2018
   exists now (`SUMMA/fileManagerERA5.txt`).
-- **SWE observations (historic_sis, esp_sis, esp_sir).** As for Chena lumped:
-  build `data/obs_qm/chena_swe_model_equivalent.nc`, then set `station_id`
-  and the `hru_id` (an `hruId` such as 101, not an index) of the HRU that
-  holds the station.
+- **SWE observations (historic_sis, esp_sis, esp_sir).**
+  `data/obs_qm/chena_dist_swe_model_equivalent.nc` is written by
+  `notebooks/data_preprocessing/explore_swe_quantile_mapping_distributed.ipynb`
+  (copy it from `outputs/obs_qm/`). `hru_stations` lists ten stations at five
+  sites in six HRUs. The lumped Chena set needs its own file, mapped to the
+  lumped model. The observation error (10 %, floor 26 kg m-2) comes from the
+  collocated SNOTEL and snow-course pairs; see `docs/PARTICLE_FILTER.md` §4.
+  These four values were set by hand in the six YAML files of the two Chena
+  distributed folders. Keep them identical.
 - Evaluation uses `seg: 0`: mizuRoute writes the outlet reach (81014576) first.
 - **Flood thresholds.** None; forecast evaluation uses empirical thresholds.

@@ -214,3 +214,6 @@ timing_stats
 /notebooks/visualization_publication/figs/*
 # macOS
 .DS_Store
+
+# Snow download HTTP cache
+/data/chena_snow/raw_cache/

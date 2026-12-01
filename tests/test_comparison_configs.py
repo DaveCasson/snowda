@@ -132,8 +132,9 @@ def test_anvil_set_matches_the_local_set_apart_from_paths(model: str) -> None:
         assert "/x-dcasson/" not in (local_dir / f"{name}.yaml").read_text()
 
 
-# Settings that differ between models: names, basin-specific observations and
-# the SWE station mapping. Everything else must match Ross lumped.
+# Settings that differ between models: names, basin-specific observations, the
+# SWE station mapping and the SWE observation error. Everything else must match
+# Ross lumped.
 _PER_MODEL_KEYS = ("case_name", "model_run_id", "description")
 
 
@@ -149,7 +150,10 @@ def _shared_settings(cfg: dict) -> dict:
         if isinstance(block.get("mizuroute"), dict):
             block["mizuroute"].pop("case_name", None)
     if "assimilation" in shared:
-        shared["assimilation"].pop("hru_stations", None)
+        # The station mapping and the observation error belong to a basin's
+        # stations: the error is estimated from them (scripts/swe_error_budget.py).
+        for key in ("hru_stations", "swe_relative_uncertainty", "swe_sigma_floor"):
+            shared["assimilation"].pop(key, None)
     return shared
 
 

@@ -180,6 +180,49 @@ def test_mapped_swe_omits_hru_without_a_usable_sample() -> None:
     assert dated.hrus[0].value == pytest.approx(4.0)
 
 
+def test_mapped_swe_uses_one_nearest_sample_per_station() -> None:
+    """A daily station counts once, like a snow course in the same HRU."""
+    times = pd.to_datetime(["2014-02-27", "2014-02-28", "2014-03-01", "2014-03-03"])
+    # Station A is daily; station B is a snow course sampled two days late.
+    swe = np.array(
+        [
+            [10.0, np.nan],
+            [20.0, np.nan],
+            [30.0, np.nan],
+            [40.0, 90.0],
+        ]
+    )
+    flags = np.where(np.isfinite(swe), 0, 3).astype(np.int8)
+    mapped = mapped_swe_by_date(
+        times,
+        ["A", "B"],
+        swe,
+        flags,
+        [datetime(2014, 3, 1)],
+        window_days=7,
+        station_to_hru={"A": 1, "B": 1},
+    )
+    dated = mapped[datetime(2014, 3, 1)]
+    assert {(s.station_id, s.value) for s in dated.samples} == {("A", 30.0), ("B", 90.0)}
+    assert dated.hrus[0].value == pytest.approx(60.0)
+
+
+def test_mapped_swe_equal_distance_uses_the_earlier_sample() -> None:
+    times = pd.to_datetime(["2014-02-28", "2014-03-02"])
+    swe = np.array([[10.0], [50.0]])
+    flags = np.zeros((2, 1), dtype=np.int8)
+    mapped = mapped_swe_by_date(
+        times,
+        ["A"],
+        swe,
+        flags,
+        [datetime(2014, 3, 1)],
+        window_days=7,
+        station_to_hru={"A": 1},
+    )
+    assert mapped[datetime(2014, 3, 1)].hrus[0].value == pytest.approx(10.0)
+
+
 def test_millimeter_swe_matches_summa_magnitude() -> None:
     assert units_are_swe("mm")
     assert units_are_swe("kg m-2")

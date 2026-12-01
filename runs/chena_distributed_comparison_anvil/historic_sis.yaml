@@ -172,17 +172,39 @@ assimilation:
     - "2024-04-01 00:00"
     - "2024-05-01 00:00"
   obs_window_days: 7
-  swe_nc: /home/x-dcasson/GitRepos/snowda/data/obs_qm/chena_swe_model_equivalent.nc
+  swe_nc: /home/x-dcasson/GitRepos/snowda/data/obs_qm/chena_dist_swe_model_equivalent.nc
   swe_var: swe_model_equivalent
   summa_swe_var: scalarSWE
   hru_stations:
-    # TODO: no Chena SWE file yet; set the station and the HRU (hruId,
-    # e.g. 101) that contains it once
-    # data/obs_qm/chena_swe_model_equivalent.nc exists.
-    - hru_id: 101
-      station_id: "TODO"
-  swe_relative_uncertainty: 0.15
-  swe_sigma_floor: 37
+    # Five sites, six HRUs. Each station is paired with the HRU that contains it
+    # (explore_swe_quantile_mapping_distributed.ipynb). A SNOTEL and the snow
+    # course beside it share an HRU and are averaged. Leave-one-site-out weights
+    # are replayed from this run (snowda.evaluation.replay); do not edit this
+    # list per site.
+    - hru_id: 1302
+      station_id: "949:AK:SNTL"   # Monument Creek SNOTEL
+    - hru_id: 1302
+      station_id: "45Q02:AK:SNOW"   # Monument Creek snow course
+    - hru_id: 1402
+      station_id: "952:AK:SNTL"   # Upper Chena SNOTEL
+    - hru_id: 1404
+      station_id: "44Q01:AK:SNOW"   # Upper Chena snow course
+    - hru_id: 2004
+      station_id: "948:AK:SNTL"   # Mt. Ryan SNOTEL
+    - hru_id: 2004
+      station_id: "46Q01:AK:SNOW"   # Mt. Ryan snow course
+    - hru_id: 2303
+      station_id: "950:AK:SNTL"   # Munson Ridge SNOTEL
+    - hru_id: 2303
+      station_id: "46P01:AK:SNOW"   # Munson Ridge snow course
+    - hru_id: 4202
+      station_id: "951:AK:SNTL"   # Teuchet Creek SNOTEL
+    - hru_id: 4202
+      station_id: "45P03:AK:SNOW"   # Teuchet Creek snow course
+  # Chena, from collocated SNOTEL and snow-course pairs
+  # (scripts/swe_error_budget.py --at-dates; docs/PARTICLE_FILTER.md section 4).
+  swe_relative_uncertainty: 0.10
+  swe_sigma_floor: 26
 
 # ---- Evaluation: keep this block identical in every file of this folder ----
 evaluation:

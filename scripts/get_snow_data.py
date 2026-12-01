@@ -11,6 +11,7 @@ import hashlib
 import json
 import logging
 import re
+import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -337,16 +338,28 @@ def download_snow(
     client = Client(out / "raw_cache", refresh)
     rows, report = [], []
 
-    def run(label, action):
+    def run(label, action, attempts=4):
         LOG.info("Fetching %s", label)
-        try:
-            result = action()
+        # The NRCS services intermittently time out or return 500s; retry with backoff
+        # so one transient failure does not leave a year missing from the record.
+        for attempt in range(1, attempts + 1):
+            try:
+                result = action()
+            except Exception as exc:
+                # ValueError marks a malformed record; the same request fails again.
+                if attempt < attempts and not isinstance(exc, ValueError):
+                    wait = 10 * 2 ** (attempt - 1)
+                    LOG.warning("%s: %s (attempt %d/%d, retrying in %ds)",
+                                label, exc, attempt, attempts, wait)
+                    time.sleep(wait)
+                    continue
+                LOG.error("%s: %s", label, exc)
+                report.append(dict(query=label, status="error", rows=0, error=str(exc)))
+                return
             rows.extend(result)
             report.append(dict(query=label, status="ok" if result else "no_observations",
                                rows=len(result), error=""))
-        except Exception as exc:
-            LOG.error("%s: %s", label, exc)
-            report.append(dict(query=label, status="error", rows=0, error=str(exc)))
+            return
 
     # Bound request sizes to calendar years for long historical downloads.
     for year in range(start_date.year, end_date.year + 1):

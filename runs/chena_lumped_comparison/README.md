@@ -38,12 +38,15 @@ Results are copied to `outputs/chena_lumped_comparison/<case_name>/`.
 
 ## Before it runs
 
-- **SWE observations (historic_sis, esp_sis, esp_sir).** There is no Chena
-  SWE file yet. The assimilating configs point at
-  `data/obs_qm/chena_swe_model_equivalent.nc` with `station_id: "TODO"` on
-  HRU 1. Build the quantile-mapped file (as for Ross,
-  `data/obs_qm/ross_yukon_swe_model_equivalent.nc`) from `data/chena_snow/`
-  and set the station. The other three configs do not need it.
+- **SWE observations (historic_sis, esp_sis, esp_sir).**
+  `data/obs_qm/chena_swe_model_equivalent.nc` is written by
+  `notebooks/data_preprocessing/explore_swe_quantile_mapping_distributed.ipynb`
+  with `BASIN = "chena_lumped"` (copy it from `outputs/obs_qm/`). Every
+  station is mapped to the climatology of the lumped ensemble-mean run, and
+  all ten pair with HRU 1, so the filter compares their mean with lumped SWE.
+  Do not use the distributed file (`chena_dist_swe_model_equivalent.nc`) here.
+  The observation error (10 %, floor 20 kg m-2) is that of the station mean;
+  see `docs/PARTICLE_FILTER.md` §4. Keep it identical in the six files.
 - **Anvil forcing.** The configs assume the GPEP output follows the Ross
   layout: `/anvil/projects/x-ees240082/users/dcasson/gpep/yrb/prod_complete/prod_complete/chena_summa/chena_forcing_ensemble_mean.nc` and
   `/anvil/projects/x-ees240082/users/dcasson/gpep/yrb/prod_complete/prod_complete/chena_summa/forcing/NNN/prod_complete_ensMember_NNN.nc`. Check
