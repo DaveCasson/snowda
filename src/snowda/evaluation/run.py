@@ -12,6 +12,8 @@ Layout written::
       forecast/summary.json              scores per issue month
       forecast/metrics.nc, metrics.json  lead-time, threshold and rank scores
       forecast/series.nc                 per-issue forecast mean and quantiles
+      forecast_bc/...                    the same, for bias-corrected traces
+      forecast_bc/bc_factors.nc          leave-one-out day-of-year factors
       swe/series.nc                      daily ensemble (and weighted) SWE
       da/updates.csv                     filter diagnostics per assimilation date
 
@@ -43,9 +45,14 @@ from snowda.evaluation import figures
 from snowda.evaluation.da import update_diagnostics
 from snowda.evaluation.forecast import (
     ForecastEvaluation,
+    bias_correct_forecasts,
+    bias_factors_dataset,
     evaluate_forecasts,
+    fit_bias_factors,
     forecast_series,
+    score_forecasts,
 )
+from snowda.evaluation.historic import water_year_of
 from snowda.evaluation.historic import evaluate_historic
 from snowda.evaluation.loaders import (
     load_historic_flow,
@@ -56,6 +63,7 @@ from snowda.evaluation.loaders import (
 )
 from snowda.evaluation.swe import swe_series
 from snowda.evaluation.weights import filter_weight_timeline
+from snowda.io.da_traces import _historic_mizuroute_files
 from snowda.io.esp_streamflow import discover_esp_mizuroute_outputs
 from snowda.utils.logging import get_logger
 
@@ -147,17 +155,122 @@ def _evaluate_forecast(
     run_dir: Path, cfg: PysummadaConfig, out_dir: Path
 ) -> tuple[ForecastEvaluation, list[str]]:
     result = evaluate_forecasts(run_dir, cfg.evaluation, out_dir)
-    result.by_issue.to_csv(out_dir / "scores_by_issue.csv", index=False)
-    _write_json(out_dir / "summary.json", result.summary)
-    forecast_series(result.forecasts, lead_scores=result.lead_scores).to_netcdf(
-        out_dir / "series.nc", engine="scipy"
-    )
+    _write_forecast_products(result, out_dir)
     return result, [
         "forecast/scores_by_issue.csv",
         "forecast/summary.json",
         "forecast/series.nc",
         "forecast/metrics.nc",
         "forecast/metrics.json",
+    ]
+
+
+def _write_forecast_products(result: ForecastEvaluation, out_dir: Path) -> None:
+    result.by_issue.to_csv(out_dir / "scores_by_issue.csv", index=False)
+    _write_json(out_dir / "summary.json", result.summary)
+    forecast_series(result.forecasts, lead_scores=result.lead_scores).to_netcdf(
+        out_dir / "series.nc", engine="scipy"
+    )
+
+
+def _finished(run: Path, current: Optional[Path]) -> bool:
+    """A run folder whose model run is complete: it has been evaluated, or is being now."""
+    if current is not None and run.resolve() == current.resolve():
+        return True
+    return (run / EVALUATION_DIRNAME / "evaluation.json").is_file()
+
+
+def resolve_reference_run_dir(path: Path, current: Optional[Path] = None) -> Path:
+    """``path`` itself, or its newest finished run folder with routed historic output.
+
+    A run folder counts as finished once its ``evaluation/evaluation.json`` is
+    written, so a reference run still in progress (comparison runs submitted
+    together) is never used half-written. ``current`` is the run being
+    evaluated, which counts as finished: an open-loop run is its own reference.
+    """
+    if _historic_mizuroute_files(path):
+        return path
+    runs = sorted(
+        (
+            child
+            for child in path.iterdir()
+            if child.is_dir() and _historic_mizuroute_files(child) and _finished(child, current)
+        ),
+        key=lambda child: child.name,
+    ) if path.is_dir() else []
+    if not runs:
+        raise FileNotFoundError(
+            f"No finished run with routed historic streamflow in {path} "
+            "(`evaluation.bias_correction.reference_run_dir`). Run the reference "
+            "first, then score this run again with "
+            "`python -m snowda.workflows.evaluate_run <run_dir>`."
+        )
+    log.info("Bias-correction reference: newest finished run folder %s", runs[-1])
+    return runs[-1]
+
+
+def _evaluate_forecast_bc(
+    run_dir: Path,
+    cfg: PysummadaConfig,
+    out_dir: Path,
+    raw: ForecastEvaluation,
+    *,
+    assimilating: bool,
+) -> tuple[ForecastEvaluation, Any, list[str]]:
+    """Score the forecasts again after the leave-one-out day-of-year correction."""
+    evaluation = cfg.evaluation
+    settings = evaluation.bias_correction
+    if settings.reference_run_dir is None:
+        reference = run_dir
+        if assimilating:
+            log.warning(
+                "Bias correction fitted on this run's own historic flow. After a SIR "
+                "resample that is not an open loop; set "
+                "`evaluation.bias_correction.reference_run_dir` to the open-loop run."
+            )
+    else:
+        reference = resolve_reference_run_dir(Path(settings.reference_run_dir), run_dir)
+    frame, observed, units, _ = pair_historic(
+        load_historic_flow(reference, evaluation), load_observations(evaluation), evaluation
+    )
+    forecast_units = {str(f.fcst.attrs.get("units", units)) for f in raw.forecasts}
+    if forecast_units - {units}:
+        raise ValueError(
+            f"Reference flow is in {units} but forecasts are in {sorted(forecast_units)}."
+        )
+    issues = pd.DatetimeIndex([f.init_time for f in raw.forecasts])
+    years = sorted({int(y) for y in water_year_of(issues, evaluation.water_year_start_month)})
+    factors = fit_bias_factors(frame, observed, evaluation, years)
+    corrected = bias_correct_forecasts(raw.forecasts, factors, evaluation.water_year_start_month)
+    result = score_forecasts(corrected, raw.obs, evaluation, out_dir)
+    result.summary["bias_correction"] = {
+        "method": settings.method,
+        "reference_run_dir": str(reference),
+        "window_days": settings.window_days,
+        "min_years": settings.min_years,
+        "factor_bounds": settings.factor_bounds,
+        "sim_floor": settings.sim_floor,
+        "factor_range": [
+            float(factors.factors.to_numpy().min()),
+            float(factors.factors.to_numpy().max()),
+        ],
+    }
+    _write_forecast_products(result, out_dir)
+    bias_factors_dataset(factors, units, str(reference)).to_netcdf(
+        out_dir / "bc_factors.nc", engine="scipy"
+    )
+    log.info(
+        "Bias-corrected forecasts scored into %s (factors %.3g to %.3g)",
+        out_dir,
+        *result.summary["bias_correction"]["factor_range"],
+    )
+    return result, factors, [
+        "forecast_bc/scores_by_issue.csv",
+        "forecast_bc/summary.json",
+        "forecast_bc/series.nc",
+        "forecast_bc/metrics.nc",
+        "forecast_bc/metrics.json",
+        "forecast_bc/bc_factors.nc",
     ]
 
 
@@ -196,6 +309,7 @@ def _write_figures(
     forecast: Optional[ForecastEvaluation],
     updates,
     swe=None,
+    forecast_bc=None,
 ) -> list[str]:
     written: list[Path] = []
     if not cfg.evaluation.figures_swe:
@@ -233,6 +347,32 @@ def _write_figures(
                 out_dir / "forecast" / "figures" / "volume_scores.png",
             )
         )
+    if forecast is not None and forecast_bc is not None:
+        corrected, factors = forecast_bc
+        figure_dir = out_dir / "forecast_bc" / "figures"
+        if not corrected.by_issue.empty:
+            written.append(
+                figures.save_figure(
+                    figures.plot_forecast_scores(corrected.by_issue),
+                    figure_dir / "volume_scores.png",
+                )
+            )
+            written.append(
+                figures.save_figure(
+                    figures.plot_bias_correction_skill(forecast.by_issue, corrected.by_issue),
+                    figure_dir / "raw_vs_bc_scores.png",
+                )
+            )
+        written.extend(
+            figures.write_bias_correction_figures(
+                forecast.forecasts,
+                corrected.forecasts,
+                factors,
+                cfg.evaluation.water_year_start_month,
+                figure_dir,
+                title=cfg.case_name,
+            )
+        )
     return [str(path.relative_to(out_dir)) for path in written if path is not None]
 
 
@@ -266,12 +406,30 @@ def evaluate_run(
     outputs.extend(written)
 
     forecast = None
+    forecast_bc = None
+    bias_correction_skipped = None
     has_forecasts = bool(discover_esp_mizuroute_outputs(root))
     if mode in FORECAST_MODES and not has_forecasts:
         raise FileNotFoundError(f"Run mode {mode} but no ESP mizuRoute traces in {root}.")
     if has_forecasts:
         forecast, written = _evaluate_forecast(root, cfg, out_dir / "forecast")
         outputs.extend(written)
+        if cfg.evaluation.bias_correction is not None:
+            try:
+                forecast_bc, bc_factors, written = _evaluate_forecast_bc(
+                    root,
+                    cfg,
+                    out_dir / "forecast_bc",
+                    forecast,
+                    assimilating=updates is not None,
+                )
+            except FileNotFoundError as exc:
+                # The reference run may not have finished yet; the raw scores stand.
+                log.warning("Bias-corrected forecasts skipped: %s", exc)
+                bias_correction_skipped = str(exc)
+            else:
+                forecast_bc = (forecast_bc, bc_factors)
+                outputs.extend(written)
 
     if updates is not None:
         (out_dir / "da").mkdir(parents=True, exist_ok=True)
@@ -284,7 +442,9 @@ def evaluate_run(
 
     if cfg.evaluation.figures:
         outputs.extend(
-            _write_figures(root, cfg, out_dir, historic, forecast, updates, swe=swe)
+            _write_figures(
+                root, cfg, out_dir, historic, forecast, updates, swe=swe, forecast_bc=forecast_bc
+            )
         )
 
     record = {
@@ -302,6 +462,8 @@ def evaluate_run(
         if not historic.by_water_year.empty
         else 0,
         "n_forecasts": int(len(forecast.by_issue)) if forecast is not None else 0,
+        "bias_corrected": forecast_bc is not None,
+        "bias_correction_skipped": bias_correction_skipped,
         "outputs": outputs,
     }
     _write_json(out_dir / "evaluation.json", record)

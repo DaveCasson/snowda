@@ -196,3 +196,15 @@ evaluation:
   min_coverage: 0.9
   figures: true
   figures_swe: true
+  # Leave-one-out day-of-year bias correction of ESP traces, scored into
+  # evaluation/forecast_bc beside the raw scores (docs/ESP_BIAS_CORRECTION.md).
+  # Factors are fitted on the newest finished esp_open_loop run of this set,
+  # so every run here is corrected the same way. Until that run has finished,
+  # forecast_bc is skipped; re-score with snowda.workflows.evaluate_run.
+  bias_correction:
+    method: doy_ratio_loo
+    reference_run_dir: ../../outputs/ross_distributed_comparison/esp_open_loop
+    window_days: 14
+    min_years: 10
+    factor_bounds: null   # e.g. [0.25, 4] for under-ice flow; null as in the paper
+    sim_floor: null

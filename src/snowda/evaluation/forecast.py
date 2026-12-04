@@ -14,6 +14,7 @@ open-loop issues have equally weighted members.
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
@@ -23,6 +24,12 @@ import pandas as pd
 import xarray as xr
 
 from snowda.config.pysummada import StreamflowEvaluationConfig
+from snowda.core.bias_correction import (
+    DOY_RATIO_LOO,
+    DoyBiasFactors,
+    apply_doy_factors,
+    loo_doy_ratio_factors,
+)
 from snowda.core.particle_filter import weighted_quantile_rows
 from snowda.evaluation.ensemble_scores import pit_histogram, weighted_pit
 from snowda.evaluation.historic import water_year_of
@@ -407,15 +414,115 @@ def summarise_by_issue_month(by_issue: pd.DataFrame) -> dict[str, Any]:
     return out
 
 
+def bias_correct_forecasts(
+    forecasts: Sequence[EspPairedForecast],
+    factors: DoyBiasFactors,
+    water_year_start_month: int,
+) -> list[EspPairedForecast]:
+    """Each forecast scaled by the day-of-year factors that leave out its water year.
+
+    Every member of one issue gets the same factor on one valid day, so ranks,
+    member weights and the paired observations are unchanged.
+    """
+    corrected = []
+    for forecast in forecasts:
+        issue = pd.DatetimeIndex([forecast.init_time])
+        year = int(water_year_of(issue, water_year_start_month)[0])
+        if year not in factors.factors.index:
+            raise KeyError(f"No bias-correction factors for water year {year}.")
+        fcst = forecast.fcst.transpose("lead", ...)
+        values = apply_doy_factors(
+            fcst.values, pd.DatetimeIndex(forecast.valid_time.values), factors.for_year(year)
+        )
+        scaled = fcst.copy(data=values).transpose(*forecast.fcst.dims)
+        scaled.attrs = dict(forecast.fcst.attrs)
+        scaled.attrs["bias_correction"] = f"{DOY_RATIO_LOO} (left out water year {year})"
+        corrected.append(dataclasses.replace(forecast, fcst=scaled))
+    return corrected
+
+
+def fit_bias_factors(
+    reference_flow: pd.DataFrame,
+    observed: pd.Series,
+    evaluation: StreamflowEvaluationConfig,
+    target_years: Sequence[int],
+) -> DoyBiasFactors:
+    """Leave-one-water-year-out factors from a historic simulation and observations.
+
+    ``reference_flow`` is ``(time, member)`` routed historic flow and
+    ``observed`` the observations on the same index and unit (as returned by
+    ``pair_historic``). The simulated climatology is the member mean.
+    """
+    settings = evaluation.bias_correction
+    if settings is None:
+        raise ValueError("The evaluation config has no `bias_correction` section.")
+    times = pd.DatetimeIndex(reference_flow.index)
+    sim = pd.Series(reference_flow.mean(axis=1, skipna=True).to_numpy(dtype=float), index=times)
+    obs = pd.Series(observed.reindex(times).to_numpy(dtype=float), index=times)
+    return loo_doy_ratio_factors(
+        obs,
+        sim,
+        water_year_of(times, evaluation.water_year_start_month),
+        target_years,
+        window_days=settings.window_days,
+        min_years=settings.min_years,
+        factor_bounds=settings.factor_bounds,
+        sim_floor=settings.sim_floor,
+    )
+
+
+def bias_factors_dataset(factors: DoyBiasFactors, units: str, reference: str) -> xr.Dataset:
+    """The factors and smoothed climatologies as a CF-style dataset."""
+
+    def variable(frame: pd.DataFrame, long_name: str, unit: str) -> xr.DataArray:
+        return xr.DataArray(
+            frame.to_numpy(),
+            dims=("water_year", "doy"),
+            attrs={"long_name": long_name, "units": unit},
+        )
+
+    dataset = xr.Dataset(
+        {
+            "factor": variable(
+                factors.factors, "multiplicative bias-correction factor (obs / sim)", "1"
+            ),
+            "obs_climatology": variable(
+                factors.obs_climatology, "smoothed observed day-of-year mean flow", units
+            ),
+            "sim_climatology": variable(
+                factors.sim_climatology, "smoothed simulated day-of-year mean flow", units
+            ),
+            "n_years": variable(factors.n_years, "years in the climatology", "1"),
+        },
+        coords={
+            "water_year": np.asarray(factors.factors.index, dtype=int),
+            "doy": np.asarray(factors.factors.columns, dtype=int),
+        },
+        attrs={
+            "method": DOY_RATIO_LOO,
+            "description": (
+                "Leave-one-water-year-out day-of-year ratio of observed to simulated "
+                "climatology, each smoothed by a centred circular rolling mean "
+                "(Sturtevant et al. 2026, section 2.2.4). Row Y leaves water year Y out."
+            ),
+            "reference_run_dir": reference,
+            "window_days": factors.window_days,
+            "min_years": factors.min_years,
+            "factor_bounds": "none" if factors.factor_bounds is None else str(list(factors.factor_bounds)),
+            "sim_floor": "none" if factors.sim_floor is None else factors.sim_floor,
+            "calendar_note": "29 February shares doy 59 with 28 February",
+        },
+    )
+    dataset["doy"].attrs = {"long_name": "day of year on a 365-day calendar"}
+    return dataset
+
+
 def evaluate_forecasts(
     run_dir: str | Path,
     evaluation: StreamflowEvaluationConfig,
     output_dir: str | Path,
 ) -> ForecastEvaluation:
     """Score every ESP issue of ``run_dir`` and write the products to ``output_dir``."""
-    out_dir = Path(output_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    options = forecast_options(evaluation)
     forecasts, obs = load_esp_forecasts(
         run_dir,
         evaluation.obs_csv,
@@ -426,6 +533,20 @@ def evaluate_forecasts(
         date_col=evaluation.date_col,
         flow_col=evaluation.flow_col,
     )
+    return score_forecasts(forecasts, obs, evaluation, output_dir)
+
+
+def score_forecasts(
+    forecasts: Sequence[EspPairedForecast],
+    obs: xr.DataArray,
+    evaluation: StreamflowEvaluationConfig,
+    output_dir: str | Path,
+) -> ForecastEvaluation:
+    """Score paired forecasts (raw or post-processed) and write the products."""
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    options = forecast_options(evaluation)
+    forecasts = list(forecasts)
     if evaluation.thresholds_csv is not None:
         thresholds = read_return_period_thresholds(evaluation.thresholds_csv)
     else:

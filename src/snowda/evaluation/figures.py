@@ -16,12 +16,14 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 from matplotlib.ticker import MaxNLocator
 
+from snowda.core.bias_correction import DoyBiasFactors, day_of_year_365
 from snowda.core.particle_filter import weighted_quantile_rows
 from snowda.evaluation.historic import (
     ESTIMATE_DETERMINISTIC,
     ESTIMATE_ENSEMBLE,
     ESTIMATE_WEIGHTED,
     WINDOW_SEASON,
+    water_year_of,
 )
 from snowda.io.da_traces import DaTraceSet
 from snowda.io.esp_streamflow import ENSEMBLE_DIM, EspPairedForecast, member_weights
@@ -242,6 +244,149 @@ def plot_forecast_scores(by_issue: pd.DataFrame) -> Figure:
     skill.set_title("Volume skill by issue date", loc="left", fontsize=10)
     skill.grid(True, alpha=0.25)
     return fig
+
+
+def _doy_values(frame: pd.DataFrame, year: int, times: pd.DatetimeIndex) -> np.ndarray:
+    return frame.loc[int(year)].to_numpy(dtype=float)[day_of_year_365(times) - 1]
+
+
+def plot_bias_correction(
+    raw: Sequence[EspPairedForecast],
+    corrected: Sequence[EspPairedForecast],
+    factors: DoyBiasFactors,
+    water_year: int,
+    *,
+    title: str = "",
+) -> Figure:
+    """Raw ESP, the day-of-year factors and the corrected ESP for one water year.
+
+    Laid out like Fig. 4 of Sturtevant et al. (2026). The middle panel shows
+    every leave-one-out factor curve in grey and this year's in black.
+    """
+    fig, axes = _new_figure(3, (11, 9.5), sharex=True)
+    start = min(pd.Timestamp(f.init_time) for f in raw) - pd.Timedelta(days=30)
+    end = max(pd.Timestamp(f.valid_time.values[-1]) for f in raw)
+    window = pd.date_range(start.normalize(), end.normalize(), freq="D")
+    obs_clim = _doy_values(factors.obs_climatology, water_year, window)
+    sim_clim = _doy_values(factors.sim_climatology, water_year, window)
+    for ax, forecasts, label in ((axes[0], raw, "Raw ESP"), (axes[2], corrected, "Bias-corrected ESP")):
+        _draw_forecast_fans(ax, forecasts, start, end)
+        for forecast in forecasts:
+            ax.plot(pd.DatetimeIndex(forecast.valid_time.values), forecast.obs.values,
+                    color=_OBS_COLOR, linewidth=1.3, label="Observed")
+        ax.plot(window, obs_clim, color="0.1", linewidth=1.0, linestyle="-.",
+                label="Observed DOY climatology (other years)")
+        if ax is axes[0]:
+            ax.plot(window, sim_clim, color="tab:cyan", linewidth=1.0, linestyle="-.",
+                    label="Simulated DOY climatology (other years)")
+        ax.set_ylabel("Streamflow (m³ s⁻¹)")
+        ax.set_title(label, loc="left", fontsize=10)
+        handles, labels = ax.get_legend_handles_labels()
+        unique = dict(zip(labels, handles))
+        ax.legend(unique.values(), unique.keys(), fontsize=7, ncol=2)
+        ax.grid(True, alpha=0.25)
+    high = max(ax.get_ylim()[1] for ax in (axes[0], axes[2]))
+    for ax in (axes[0], axes[2]):
+        ax.set_ylim(0, high)
+    middle = axes[1]
+    for year in factors.factors.index:
+        if int(year) != int(water_year):
+            middle.plot(window, _doy_values(factors.factors, year, window),
+                        color="0.7", linewidth=0.6)
+    middle.plot(window, _doy_values(factors.factors, water_year, window), color="0.05",
+                linewidth=1.6, label=f"Factors leaving out water year {water_year}")
+    middle.axhline(1.0, color="0.3", linewidth=0.8, linestyle=":")
+    for forecast in raw:
+        middle.axvline(pd.Timestamp(forecast.init_time), color="0.4", linewidth=0.7, linestyle=":")
+    middle.set_ylabel("Factor (obs / sim)")
+    middle.set_title(
+        f"Smoothed day-of-year factors ({factors.window_days}-day window)", loc="left", fontsize=10
+    )
+    middle.legend(fontsize=7)
+    middle.grid(True, alpha=0.25)
+    if title:
+        fig.suptitle(title, fontsize=11)
+    return fig
+
+
+def plot_bias_correction_factors(factors: DoyBiasFactors) -> Figure:
+    """Every leave-one-out factor curve against day of year."""
+    fig, axes = _new_figure(1, (10, 4.2))
+    ax = axes[0]
+    doy = factors.factors.columns.to_numpy()
+    for year in factors.factors.index:
+        ax.plot(doy, factors.factors.loc[year].to_numpy(), linewidth=0.7, alpha=0.7)
+    ax.axhline(1.0, color="0.2", linewidth=0.8, linestyle=":")
+    ax.set_xlim(1, 365)
+    ax.set_xlabel("Day of year")
+    ax.set_ylabel("Factor (obs / sim)")
+    ax.set_title(
+        f"Leave-one-out day-of-year factors, one curve per left-out water year "
+        f"({factors.window_days}-day window)",
+        loc="left",
+        fontsize=10,
+    )
+    ax.grid(True, alpha=0.25)
+    return fig
+
+
+def plot_bias_correction_skill(raw: pd.DataFrame, corrected: pd.DataFrame) -> Figure:
+    """Volume error, volume CRPSS and mean daily CRPSS per issue: raw against corrected."""
+    keys = ["init_time", "init_month"]
+    merged = raw.merge(corrected, on=keys, suffixes=("_raw", "_bc"))
+    fig = Figure(figsize=(13, 4.4), layout="constrained")
+    FigureCanvasAgg(fig)
+    panels = fig.subplots(1, 3)
+    columns = (
+        ("volume_error_pct", "Volume error of the median (%)"),
+        ("volume_crpss", "Volume CRPSS"),
+        ("crpss_mean", "Mean daily CRPSS"),
+    )
+    for ax, (column, label) in zip(panels, columns):
+        for i, month in enumerate(sorted(merged["init_month"].unique())):
+            rows = merged[merged["init_month"] == month]
+            ax.scatter(rows[f"{column}_raw"], rows[f"{column}_bc"], s=18,
+                       color=_ISSUE_COLORS[i % len(_ISSUE_COLORS)], label=f"Issued {month}")
+        both = merged[[f"{column}_raw", f"{column}_bc"]].to_numpy(dtype=float)
+        if np.isfinite(both).any():
+            low, high = np.nanmin(both), np.nanmax(both)
+            ax.plot([low, high], [low, high], color="0.2", linewidth=0.9, linestyle="--")
+        ax.set_xlabel(f"Raw: {label}")
+        ax.set_ylabel(f"Bias-corrected: {label}")
+        ax.grid(True, alpha=0.25)
+    panels[0].legend(fontsize=8)
+    fig.suptitle("Bias-corrected against raw ESP, one point per issue date", fontsize=11)
+    return fig
+
+
+def write_bias_correction_figures(
+    raw: Sequence[EspPairedForecast],
+    corrected: Sequence[EspPairedForecast],
+    factors: DoyBiasFactors,
+    water_year_start_month: int,
+    out_dir: Path,
+    *,
+    title: str = "",
+) -> list[Path]:
+    """``bc_factors.png`` and one ``bc_wy_<year>.png`` per water year with forecasts."""
+    paths = [_save(plot_bias_correction_factors(factors), out_dir / "bc_factors.png")]
+    by_year: dict[int, tuple[list, list]] = {}
+    for before, after in zip(raw, corrected):
+        issue = pd.DatetimeIndex([before.init_time])
+        year = int(water_year_of(issue, water_year_start_month)[0])
+        pair = by_year.setdefault(year, ([], []))
+        pair[0].append(before)
+        pair[1].append(after)
+    for year, (before, after) in sorted(by_year.items()):
+        fig = plot_bias_correction(
+            before,
+            after,
+            factors,
+            year,
+            title=f"{title} — water year {year}" if title else f"Water year {year}",
+        )
+        paths.append(_save(fig, out_dir / f"bc_wy_{year}.png"))
+    return paths
 
 
 def write_water_year_figures(

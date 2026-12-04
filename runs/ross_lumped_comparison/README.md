@@ -58,6 +58,12 @@ python -m snowda.workflows.evaluate_run <run_dir>
 - `historic/figures/wy_<year>.png`: one figure per water year.
 - `forecast/scores_by_issue.csv`: one row per forecast issue date.
 - `forecast/summary.json`, `forecast/metrics.nc`: scores per issue month.
+- `forecast_bc/`: the same forecast scores after the leave-one-out
+  day-of-year bias correction, written only when `evaluation.bias_correction`
+  is set. Point `reference_run_dir` at this set's `esp_open_loop` output in
+  every file. Run `esp_open_loop` first, or re-score the other runs after it
+  finishes; until then `forecast_bc/` is skipped and `evaluation.json` says why.
+  See `docs/ESP_BIAS_CORRECTION.md`.
 - `forecast/series.nc`: per issue, the forecast mean and 10/25/50/75/90 %
   quantiles with the observation, and CRPS / CRPSS by lead, for fan charts and
   lead-by-lead comparisons between runs.

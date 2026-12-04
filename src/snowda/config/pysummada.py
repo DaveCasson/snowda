@@ -72,6 +72,34 @@ class StreamflowEvaluationConfig:
     swe: bool = True
     # Keyword overrides for ``compute_esp_metrics`` (see FORECAST_EVALUATION_KEYS).
     forecast: Mapping[str, Any] = field(default_factory=dict)
+    # Optional post-processing of ESP traces; corrected forecasts are scored
+    # into ``evaluation/forecast_bc`` beside the raw ones.
+    bias_correction: Optional["ForecastBiasCorrectionConfig"] = None
+
+
+@dataclass(frozen=True)
+class ForecastBiasCorrectionConfig:
+    """Leave-one-out day-of-year ratio correction (``snowda.core.bias_correction``).
+
+    ``reference_run_dir`` holds the routed historic simulation the factors are
+    fitted on. It may be a run folder or the ``output_dir`` above timestamped
+    run folders, in which case the newest one with routed historic output is
+    used. Without it the evaluated run's own historic simulation is used, which
+    is an open loop only for open-loop and SIS runs.
+    """
+
+    method: str = "doy_ratio_loo"
+    reference_run_dir: Optional[Path] = None
+    window_days: int = 14
+    min_years: int = 10
+    factor_bounds: Optional[tuple[float, float]] = None
+    # Lower limit on the smoothed simulated climatology, in the flow unit.
+    sim_floor: Optional[float] = None
+
+
+BIAS_CORRECTION_KEYS = frozenset(
+    {"method", "reference_run_dir", "window_days", "min_years", "factor_bounds", "sim_floor"}
+)
 
 
 FORECAST_EVALUATION_KEYS = frozenset(
@@ -999,6 +1027,60 @@ def _resolve_mizuroute(
     return None
 
 
+def _load_bias_correction_config(
+    raw: Any, base_dir: Path | None
+) -> Optional[ForecastBiasCorrectionConfig]:
+    if raw in (None, False, {}):
+        return None
+    if not isinstance(raw, Mapping):
+        raise TypeError("`evaluation.bias_correction` must be a mapping.")
+    unknown = sorted(set(raw) - BIAS_CORRECTION_KEYS)
+    if unknown:
+        raise ValueError(
+            f"Unknown `evaluation.bias_correction` key(s): {', '.join(unknown)}. "
+            f"Allowed: {', '.join(sorted(BIAS_CORRECTION_KEYS))}."
+        )
+    from snowda.core.bias_correction import BIAS_CORRECTION_METHODS
+
+    method = str(raw.get("method", "doy_ratio_loo"))
+    if method not in BIAS_CORRECTION_METHODS:
+        raise ValueError(
+            f"`evaluation.bias_correction.method` must be one of {BIAS_CORRECTION_METHODS}."
+        )
+    window_days = int(raw.get("window_days", 14))
+    if not 1 <= window_days <= 365:
+        raise ValueError("`evaluation.bias_correction.window_days` must be 1 to 365.")
+    min_years = int(raw.get("min_years", 10))
+    if min_years < 1:
+        raise ValueError("`evaluation.bias_correction.min_years` must be at least 1.")
+    bounds_raw = raw.get("factor_bounds")
+    factor_bounds = None
+    if bounds_raw is not None:
+        if not isinstance(bounds_raw, (list, tuple)) or len(bounds_raw) != 2:
+            raise ValueError("`evaluation.bias_correction.factor_bounds` must be [low, high].")
+        factor_bounds = (float(bounds_raw[0]), float(bounds_raw[1]))
+        if not 0.0 < factor_bounds[0] <= 1.0 <= factor_bounds[1]:
+            raise ValueError(
+                "`evaluation.bias_correction.factor_bounds` must satisfy 0 < low <= 1 <= high."
+            )
+    sim_floor = raw.get("sim_floor")
+    if sim_floor is not None:
+        sim_floor = float(sim_floor)
+        if sim_floor < 0:
+            raise ValueError("`evaluation.bias_correction.sim_floor` must be >= 0.")
+    reference = raw.get("reference_run_dir")
+    return ForecastBiasCorrectionConfig(
+        method=method,
+        reference_run_dir=(
+            _normalize_path(str(reference), base_dir, allow_relative=True) if reference else None
+        ),
+        window_days=window_days,
+        min_years=min_years,
+        factor_bounds=factor_bounds,
+        sim_floor=sim_floor,
+    )
+
+
 def _load_evaluation_config(
     cfg: Dict[str, Any], base_dir: Path | None
 ) -> Optional[StreamflowEvaluationConfig]:
@@ -1040,7 +1122,9 @@ def _load_evaluation_config(
             f"Unknown `evaluation.forecast` key(s): {', '.join(unknown)}. "
             f"Allowed: {', '.join(sorted(FORECAST_EVALUATION_KEYS))}."
         )
+    bias_correction = _load_bias_correction_config(raw.get("bias_correction"), base_dir)
     return StreamflowEvaluationConfig(
+        bias_correction=bias_correction,
         thresholds_csv=(
             _normalize_path(str(thresholds_csv), base_dir, allow_relative=False)
             if thresholds_csv
