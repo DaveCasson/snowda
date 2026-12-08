@@ -17,8 +17,10 @@ seg: 0
 return_periods: [5, 10, 20]
 event_probability_threshold: 0.5
 exclude_verification_year: true
-crps_method: fair
-fair_brier: true
+# Plain (ECDF) CRPS and Brier score: the only estimators defined for
+# likelihood-weighted (SIS) issues, so every run is scored the same way.
+crps_method: ecdf
+fair_brier: false
 # One CRPS and one CRPSS per forecast for the maximum discharge over the horizon,
 # referenced to observed peaks in the same calendar window of other years.
 score_peak: true

@@ -222,3 +222,27 @@ def test_every_comparison_figure_renders(results: Path):
     for figure in figures:
         assert isinstance(figure, Figure)
         figure.canvas.draw()
+
+
+def test_paired_skill_is_a_ratio_of_means_with_a_paired_interval():
+    import pandas as pd
+
+    from snowda.evaluation import compare as Cm
+
+    keys = pd.date_range("2000-03-01", periods=10, freq="12MS")
+    reference = pd.Series(np.linspace(1.0, 10.0, 10), index=keys)
+    run = 0.75 * reference
+    result = Cm.paired_skill(run, reference, "volume_crps", method="SIS", reference="Open loop")
+    assert result.skill == pytest.approx(0.25)
+    assert result.ci_lower == pytest.approx(0.25) and result.ci_upper == pytest.approx(0.25)
+    assert result.significant
+    with pytest.raises(ValueError, match="error score"):
+        Cm.paired_skill(run, reference, "crpss")
+    scores = pd.concat(
+        [
+            pd.DataFrame({"method": "Open loop", "init_time": keys, "volume_crps": reference.values}),
+            pd.DataFrame({"method": "SIS", "init_time": keys, "volume_crps": run.values}),
+        ]
+    )
+    table = Cm.paired_skill_table(scores, ["volume_crps"], key="init_time")
+    assert table.loc[0, "skill"] == pytest.approx(0.25)

@@ -1333,3 +1333,133 @@ def test_plot_volume_scores_and_lead_interval():
     plt.close(volume_fig)
     with pytest.raises(KeyError, match="score_volume"):
         plot_volume_scores(xr.Dataset({"crps": metrics["crps"]}))
+
+
+# ---- ratio-of-means skill, paired intervals and weighted events ----------
+
+
+def _weighted(forecast: EspPairedForecast, weights: list[float]) -> EspPairedForecast:
+    fcst = forecast.fcst.assign_coords(weight=("member", np.asarray(weights, float)))
+    return EspPairedForecast(
+        fcst=fcst,
+        obs=forecast.obs,
+        init_time=forecast.init_time,
+        init_month=forecast.init_month,
+        n_pairs=forecast.n_pairs,
+        source_files=forecast.source_files,
+    )
+
+
+def test_ratio_of_means_skill_differs_from_mean_of_ratios():
+    from snowda.workflows.evaluate_esp_streamflow import ratio_of_means_skill
+
+    score = xr.DataArray([1.0, 1.0, np.nan], dims=("init_time",))
+    ref = xr.DataArray([2.0, 10.0, 4.0], dims=("init_time",))
+    # The third case has no forecast score, so its reference is left out too.
+    assert float(ratio_of_means_skill(score, ref, "init_time")) == pytest.approx(
+        1.0 - 1.0 / 6.0
+    )
+    assert float(skill_score(score, ref).mean()) == pytest.approx(0.7)
+    zero = ratio_of_means_skill(score, xr.zeros_like(ref), "init_time")
+    assert np.isnan(float(zero))
+
+
+def test_monthly_crpss_is_the_ratio_of_mean_crps():
+    from snowda.workflows.evaluate_esp_streamflow import _score_crps_group
+
+    times = pd.date_range("1995-01-01", "2002-12-31", freq="D")
+    rng = np.random.default_rng(3)
+    yearly = {year: 10.0 + 40.0 * rng.random() for year in range(1995, 2003)}
+    obs = _series(times, np.array([yearly[t.year] for t in times]))
+    forecasts = [
+        _paired_forecast(
+            f"{year}-02-01",
+            {"a": [20.0] * 3, "b": [30.0] * 3, "c": [45.0] * 3},
+            [yearly[year]] * 3,
+        )
+        for year in (2000, 2001, 2002)
+    ]
+    metrics = compute_esp_metrics(
+        forecasts, obs, _thresholds(), return_periods=(5,), bootstrap_iterations=0, score_volume=True
+    )
+    crps, ref, per_issue = _score_crps_group(
+        forecasts, obs, exclude_verification_year=True, crps_method="ecdf"
+    )
+    expected = 1.0 - float(crps.mean()) / float(ref.mean())
+    month = metrics.sel(init_month="02-01")
+    assert float(month["crpss_mean"]) == pytest.approx(expected)
+    assert float(month["crpss_mean"]) != pytest.approx(float(per_issue.mean()), abs=1e-3)
+    np.testing.assert_allclose(
+        month["crps_ref"].values, ref.mean("init_time").values
+    )
+    volume_expected = 1.0 - float(month["volume_crps"].mean()) / float(
+        month["volume_crps_ref"].mean()
+    )
+    assert float(month["volume_crpss_mean"]) == pytest.approx(volume_expected)
+    assert metrics.attrs["skill_aggregation"] == "ratio_of_means"
+
+
+def test_skill_interval_resamples_forecast_and_reference_together():
+    from snowda.workflows.evaluate_esp_streamflow import _confidence_bounds
+
+    init = pd.date_range("2000-02-01", periods=8, freq="12MS")
+    ref = xr.DataArray(
+        np.array([1.0, 9.0, 2.0, 7.0, 3.0, 12.0, 5.0, 4.0]),
+        dims=("init_time",),
+        coords={"init_time": init},
+    )
+    score = 0.5 * ref
+    bounds = _confidence_bounds(
+        score,
+        {"skill": ("init_time",)},
+        reference=ref,
+        block_size=2,
+        n_iteration=200,
+        circular=True,
+        ci_level=0.9,
+        seed=1,
+    )
+    lower, upper = bounds["skill"]
+    # Every resample keeps each forecast with its own reference, so the skill
+    # is exactly 0.5 in all of them. Independent resampling would spread it.
+    assert float(lower) == pytest.approx(0.5)
+    assert float(upper) == pytest.approx(0.5)
+
+
+def test_weighted_issues_refuse_fair_estimators():
+    times = pd.date_range("1998-01-01", "2002-12-31", freq="D")
+    obs = _series(times, np.full(times.size, 50.0))
+    forecast = _weighted(
+        _paired_forecast(
+            "2002-02-01", {"a": [40.0] * 3, "b": [60.0] * 3}, [50.0] * 3
+        ),
+        [0.8, 0.2],
+    )
+    with pytest.raises(ValueError, match="crps_method"):
+        compute_esp_metrics(
+            [forecast], obs, _thresholds(), return_periods=(5,), crps_method="fair", bootstrap_iterations=0
+        )
+    with pytest.raises(ValueError, match="fair_brier"):
+        compute_esp_metrics(
+            [forecast], obs, _thresholds(), return_periods=(5,), fair_brier=True, bootstrap_iterations=0
+        )
+
+
+def test_event_probability_and_brier_score_use_member_weights():
+    times = pd.date_range("1998-01-01", "2002-12-31", freq="D")
+    obs = _series(times, np.full(times.size, 50.0))
+    forecast = _weighted(
+        _paired_forecast(
+            "2002-02-01", {"a": [50.0] * 3, "b": [150.0] * 3}, [50.0] * 3
+        ),
+        [0.9, 0.1],
+    )
+    metrics = compute_esp_metrics(
+        [forecast], obs, _thresholds(), return_periods=(5,), bootstrap_iterations=0
+    )
+    month = metrics.sel(init_month="02-01", return_period=5)
+    probability = float(month["event_probability"].dropna("init_time").squeeze())
+    assert probability == pytest.approx(0.1)
+    # The peak of 50 stays below the threshold of 100: Brier = 0.1 ** 2.
+    assert float(month["bs"]) == pytest.approx(0.01)
+    assert "weighting" in metrics["rank_histogram"].attrs

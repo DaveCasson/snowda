@@ -459,6 +459,11 @@ def paired_comparison(
     ``block > 1`` consecutive keys are resampled together, for scores that are
     correlated from one water year or issue date to the next. ``p_value`` is
     the two-sided Wilcoxon signed-rank test of the paired improvements.
+
+    Use it on scores, such as CRPS, rather than on per-case skill (CRPSS):
+    the mean difference in per-case skill weights each case by one over its
+    reference score. ``paired_skill`` gives the skill of one run against
+    another as a ratio of means.
     """
     paired = pd.concat([run_values.rename("run"), reference_values.rename("ref")], axis=1).dropna()
     paired = paired.sort_index()
@@ -494,6 +499,114 @@ def paired_comparison(
         win_fraction=float(np.mean(gains > 0)),
         p_value=p_value,
     )
+
+
+@dataclass(frozen=True)
+class PairedSkill:
+    """Skill of a run against a reference run, ``1 - mean(run) / mean(reference)``."""
+
+    metric: str
+    method: str
+    reference: str
+    n: int
+    run_mean: float
+    reference_mean: float
+    skill: float
+    ci_lower: float
+    ci_upper: float
+
+    @property
+    def significant(self) -> bool:
+        """The interval excludes zero, with enough cases for an interval to mean much."""
+        return bool(self.n >= MIN_PAIRED_CASES and (self.ci_lower > 0 or self.ci_upper < 0))
+
+
+def paired_skill(
+    run_values: pd.Series,
+    reference_values: pd.Series,
+    metric: str,
+    *,
+    method: str = "",
+    reference: str = "",
+    n_boot: int = 4000,
+    block: int = 1,
+    ci_level: float = 0.9,
+    seed: int = 0,
+) -> PairedSkill:
+    """Skill of ``run`` over ``reference`` on an error score, as a ratio of means.
+
+    ``skill = 1 - mean(run) / mean(reference)`` over the keys both have, for
+    a negatively oriented score such as CRPS, volume CRPS or peak CRPS. With
+    the open-loop run as ``reference`` this is the CRPSS of a filter against
+    the open loop. The interval is a (block) bootstrap that resamples the same
+    keys for both runs, so it keeps the pairing.
+    """
+    if metric in HIGHER_IS_BETTER or metric in TARGET_VALUE:
+        raise ValueError(
+            f"paired_skill needs an error score where lower is better, not {metric!r}."
+        )
+    paired = pd.concat([run_values.rename("run"), reference_values.rename("ref")], axis=1)
+    paired = paired.replace([np.inf, -np.inf], np.nan).dropna().sort_index()
+    run = paired["run"].to_numpy(float)
+    ref = paired["ref"].to_numpy(float)
+    n = int(run.size)
+    nan = float("nan")
+    if n == 0 or not ref.mean() > 0:
+        return PairedSkill(metric, method, reference, n, nan, nan, nan, nan, nan)
+    skill = 1.0 - run.mean() / ref.mean()
+    rng = np.random.default_rng(seed)
+    block = max(1, min(int(block), n))
+    n_blocks = int(np.ceil(n / block))
+    starts = rng.integers(0, n, size=(n_boot, n_blocks))
+    index = ((starts[:, :, None] + np.arange(block)[None, None, :]) % n).reshape(n_boot, -1)[:, :n]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        resampled = 1.0 - run[index].mean(axis=1) / ref[index].mean(axis=1)
+    alpha = (1.0 - ci_level) / 2.0
+    lower, upper = np.nanquantile(resampled, [alpha, 1.0 - alpha])
+    return PairedSkill(
+        metric=metric,
+        method=method,
+        reference=reference,
+        n=n,
+        run_mean=float(run.mean()),
+        reference_mean=float(ref.mean()),
+        skill=float(skill),
+        ci_lower=float(lower),
+        ci_upper=float(upper),
+    )
+
+
+def paired_skill_table(
+    scores: pd.DataFrame,
+    metrics: Sequence[str],
+    *,
+    key: str,
+    reference: str = OPEN_LOOP,
+    group: Optional[str] = None,
+    **kwargs: Any,
+) -> pd.DataFrame:
+    """``paired_skill`` of every method against ``reference`` for each error score.
+
+    Same layout as ``paired_table``: ``scores`` is long format with
+    ``method``, ``key`` and metric columns, and ``group`` splits the table.
+    """
+    rows = []
+    groups = [(None, scores)] if group is None else list(scores.groupby(group))
+    for group_value, frame in groups:
+        base = frame[frame["method"] == reference].set_index(key)
+        for method in [m for m in METHODS if m in set(frame["method"]) and m != reference]:
+            other = frame[frame["method"] == method].set_index(key)
+            for metric in metrics:
+                if metric not in other or metric not in base:
+                    continue
+                result = paired_skill(
+                    other[metric], base[metric], metric, method=method, reference=reference, **kwargs
+                )
+                row = result.__dict__ | {"significant": result.significant}
+                if group is not None:
+                    row = {group: group_value} | row
+                rows.append(row)
+    return pd.DataFrame(rows)
 
 
 def paired_table(

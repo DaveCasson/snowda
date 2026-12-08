@@ -54,6 +54,7 @@ from snowda.workflows.evaluate_esp_streamflow import (
     _score_peak_group,
     _score_volume_group,
     compute_esp_metrics,
+    ratio_of_means_skill,
     write_esp_evaluation_products,
 )
 
@@ -69,7 +70,9 @@ FORECAST_DEFAULTS: dict[str, Any] = {
     # CRPS, and the fair estimator is systematically lower for a finite
     # ensemble. One estimator for every issue keeps runs comparable.
     "crps_method": "ecdf",
-    "fair_brier": True,
+    # Plain Brier score for the same reason: the fair correction exists only
+    # for equally weighted members.
+    "fair_brier": False,
     "score_peak": True,
     "score_volume": True,
     "bootstrap_iterations": 100,
@@ -198,6 +201,8 @@ def forecast_series(
     if lead_scores is not None:
         aligned = lead_scores.reindex(init_time=dataset["init_time"], lead=dataset["lead"])
         dataset["crps"] = aligned["crps"].transpose("init_time", "lead")
+        if "crps_ref" in aligned:
+            dataset["crps_ref"] = aligned["crps_ref"].transpose("init_time", "lead")
         dataset["crpss"] = aligned["crpss"].transpose("init_time", "lead")
     return dataset
 
@@ -298,6 +303,12 @@ def scores_by_issue(
     The second result has dims ``(init_time, lead)``; it lets two runs be
     compared lead by lead on the issue dates they share.
 
+    Each row carries the forecast CRPS and the climatology CRPS behind every
+    skill score (``crps_mean`` / ``crps_ref_mean`` over the ``n_lead_scored``
+    leads where both exist, ``volume_crps`` / ``volume_crps_ref``,
+    ``peak_crps`` / ``peak_crps_ref``), so skill over any set of issues is a
+    ratio of means. The per-issue CRPSS columns are diagnostics.
+
     With ``thresholds`` (``return_period`` coordinate), each row also holds,
     per return period ``T``: ``p_exceed_{T}y``, the (likelihood-weighted)
     probability that the peak over the horizon exceeds the threshold;
@@ -306,17 +317,20 @@ def scores_by_issue(
     """
     rows: list[dict[str, Any]] = []
     lead_crps: list[xr.DataArray] = []
+    lead_ref: list[xr.DataArray] = []
     lead_crpss: list[xr.DataArray] = []
     for init_month, group in group_forecasts_by_init_month(forecasts).items():
         kwargs = {
             "exclude_verification_year": exclude_verification_year,
             "crps_method": crps_method,
         }
-        crps, crpss = _score_crps_group(group, obs, **kwargs)
+        crps, crps_ref, crpss = _score_crps_group(group, obs, **kwargs)
         lead_crps.append(crps)
+        lead_ref.append(crps_ref)
         lead_crpss.append(crpss)
-        peak_crps, peak_crpss = _score_peak_group(group, obs, **kwargs)
-        volume_crps, volume_crpss = _score_volume_group(group, obs, **kwargs)
+        paired = np.isfinite(crps) & np.isfinite(crps_ref)
+        peak_crps, peak_ref, peak_crpss = _score_peak_group(group, obs, **kwargs)
+        volume_crps, volume_ref, volume_crpss = _score_volume_group(group, obs, **kwargs)
         for forecast in group:
             init = pd.Timestamp(forecast.init_time)
             fcst_volume, obs_volume = volume_over_horizon(forecast.fcst, forecast.obs)
@@ -344,9 +358,17 @@ def scores_by_issue(
                         else float(forecast.n_members)
                     ),
                     "n_lead": int(forecast.fcst.sizes["lead"]),
-                    "crps_mean": float(crps.sel(init_time=init).mean("lead", skipna=True)),
+                    "n_lead_scored": int(paired.sel(init_time=init).sum()),
+                    "crps_mean": float(
+                        crps.where(paired).sel(init_time=init).mean("lead", skipna=True)
+                    ),
+                    "crps_ref_mean": float(
+                        crps_ref.where(paired).sel(init_time=init).mean("lead", skipna=True)
+                    ),
                     "crpss_mean": float(
-                        crpss.sel(init_time=init).mean("lead", skipna=True)
+                        ratio_of_means_skill(
+                            crps.sel(init_time=init), crps_ref.sel(init_time=init), "lead"
+                        )
                     ),
                     "volume_obs": observed_volume,
                     "volume_median": volume["median"],
@@ -360,12 +382,14 @@ def scores_by_issue(
                         else np.nan
                     ),
                     "volume_crps": float(volume_crps.sel(init_time=init)),
+                    "volume_crps_ref": float(volume_ref.sel(init_time=init)),
                     "volume_crpss": float(volume_crpss.sel(init_time=init)),
                     "peak_obs": float(obs_peak),
                     "peak_median": peak["median"],
                     "peak_q10": peak["q10"],
                     "peak_q90": peak["q90"],
                     "peak_crps": float(peak_crps.sel(init_time=init)),
+                    "peak_crps_ref": float(peak_ref.sel(init_time=init)),
                     "peak_crpss": float(peak_crpss.sel(init_time=init)),
                 }
             )
@@ -373,6 +397,7 @@ def scores_by_issue(
     lead_scores = xr.Dataset(
         {
             "crps": xr.concat(lead_crps, dim="init_time", join="outer"),
+            "crps_ref": xr.concat(lead_ref, dim="init_time", join="outer"),
             "crpss": xr.concat(lead_crpss, dim="init_time", join="outer"),
         }
     ).sortby("init_time")
@@ -381,8 +406,35 @@ def scores_by_issue(
     return table, lead_scores
 
 
+def ratio_of_means(
+    rows: pd.DataFrame, score: str, reference: str, weight: str | None = None
+) -> tuple[float, float, float]:
+    """Mean score, mean reference score and ``1 - mean / mean_ref`` over ``rows``.
+
+    Only rows where both scores are finite count. ``weight`` names a column of
+    case counts (such as ``n_lead_scored``) when each row is itself a mean.
+    """
+    if score not in rows or reference not in rows:
+        return float("nan"), float("nan"), float("nan")
+    columns = [score, reference] + ([weight] if weight and weight in rows else [])
+    frame = rows[columns].replace([np.inf, -np.inf], np.nan).dropna()
+    if frame.empty:
+        return float("nan"), float("nan"), float("nan")
+    w = frame[weight].to_numpy(float) if len(columns) == 3 else np.ones(len(frame))
+    if not np.sum(w) > 0:
+        return float("nan"), float("nan"), float("nan")
+    mean = float(np.average(frame[score], weights=w))
+    mean_ref = float(np.average(frame[reference], weights=w))
+    skill = 1.0 - mean / mean_ref if mean_ref > 0 else float("nan")
+    return mean, mean_ref, skill
+
+
 def summarise_by_issue_month(by_issue: pd.DataFrame) -> dict[str, Any]:
-    """Mean scores and volume-forecast statistics for each issue month."""
+    """Mean scores and volume-forecast statistics for each issue month.
+
+    Skill scores are ratios of means over the month's issues (``ratio_of_means``),
+    not means of per-issue skill.
+    """
     out: dict[str, Any] = {}
     for init_month, rows in by_issue.groupby("init_month"):
         volumes = rows[["volume_obs", "volume_median", "volume_spread"]].dropna()
@@ -398,18 +450,30 @@ def summarise_by_issue_month(by_issue: pd.DataFrame) -> dict[str, Any]:
                 spread_skill = float(
                     np.sqrt(np.mean(volumes["volume_spread"] ** 2)) / rmse
                 )
+        crps_mean, crps_ref_mean, crpss_mean = ratio_of_means(
+            rows, "crps_mean", "crps_ref_mean", "n_lead_scored"
+        )
+        volume_crps, volume_crps_ref, volume_crpss = ratio_of_means(
+            rows, "volume_crps", "volume_crps_ref"
+        )
+        peak_crps, peak_crps_ref, peak_crpss = ratio_of_means(
+            rows, "peak_crps", "peak_crps_ref"
+        )
         out[str(init_month)] = {
             "n_forecasts": int(len(rows)),
-            "crps_mean": float(rows["crps_mean"].mean()),
-            "crpss_mean": float(rows["crpss_mean"].mean()),
-            "volume_crps_mean": float(rows["volume_crps"].mean()),
-            "volume_crpss_mean": float(rows["volume_crpss"].mean()),
+            "crps_mean": crps_mean,
+            "crps_ref_mean": crps_ref_mean,
+            "crpss_mean": crpss_mean,
+            "volume_crps_mean": volume_crps,
+            "volume_crps_ref_mean": volume_crps_ref,
+            "volume_crpss_mean": volume_crpss,
             "volume_bias_pct": float(rows["volume_error_pct"].mean()),
             "volume_mean_abs_error_pct": float(rows["volume_error_pct"].abs().mean()),
             "volume_correlation": correlation,
             "volume_spread_skill": spread_skill,
-            "peak_crps_mean": float(rows["peak_crps"].mean()),
-            "peak_crpss_mean": float(rows["peak_crpss"].mean()),
+            "peak_crps_mean": peak_crps,
+            "peak_crps_ref_mean": peak_crps_ref,
+            "peak_crpss_mean": peak_crpss,
         } | _brier_skill(rows)
     return out
 
@@ -572,6 +636,7 @@ def score_forecasts(
         "ensemble_dim": ENSEMBLE_DIM,
         "crps_method": str(options["crps_method"]),
         "skill_reference": "observational streamflow climatology",
+        "skill_aggregation": "ratio_of_means",
         "thresholds_source": metrics.attrs["thresholds_source"],
         "by_issue_month": summarise_by_issue_month(by_issue),
         "pit_histogram_by_issue_month": weighted_pit_by_month(forecasts),

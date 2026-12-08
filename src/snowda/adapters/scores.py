@@ -34,7 +34,10 @@ from scores.processing import block_bootstrap as _block_bootstrap
 
 DEFAULT_REDUCE_DIMS = "time"
 DEFAULT_ENSEMBLE_DIM = "member"
-DEFAULT_CRPS_METHOD = "fair"
+# Plain (ECDF) CRPS. The fair estimator (Ferro 2014) exists only for equally
+# weighted members; snowda scores likelihood-weighted ensembles too, and every
+# ensemble is scored with one estimator so runs stay comparable.
+DEFAULT_CRPS_METHOD = "ecdf"
 KGE_METHOD = "2009"
 
 HYDROLOGY_DETERMINISTIC_METRICS = (
@@ -278,7 +281,10 @@ def crps_for_ensemble(
     preserve_dims: str | Sequence[str] | None = None,
     **kwargs: Any,
 ) -> xr.DataArray:
-    """CRPS for an ensemble; default method is fair CRPS (Ferro 2014)."""
+    """CRPS for an ensemble; the default is the plain (ECDF) estimator.
+
+    ``method="fair"`` gives the fair CRPS (Ferro 2014) for equally weighted members.
+    """
     return _crps_for_ensemble(
         fcst,
         obs,

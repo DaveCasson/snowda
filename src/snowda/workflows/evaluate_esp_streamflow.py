@@ -13,7 +13,6 @@ import scores
 import xarray as xr
 
 from snowda.adapters.scores import (
-    DEFAULT_CRPS_METHOD,
     block_bootstrap,
     brier_score,
     brier_score_for_ensemble,
@@ -65,6 +64,14 @@ DEFAULT_BOOTSTRAP_CI_LEVEL = 0.9
 DEFAULT_BOOTSTRAP_SEED = 0
 VOLUME_DEFINITION = "sum of paired daily mean discharge times 86400 s, in m3"
 VOLUME_SKILL_REFERENCE = "observational water volume on the same calendar days"
+# Plain (ECDF) CRPS for every ensemble, forecast and climatology alike. A
+# likelihood-weighted (SIS) issue can only be scored with the plain weighted
+# estimator, and the fair estimator is systematically lower for a finite
+# ensemble, so mixing the two would bias comparisons between runs.
+ESP_CRPS_METHOD = "ecdf"
+# Skill scores are ``1 - mean(score) / mean(score_ref)`` over the forecasts
+# pooled (Murphy 1988; Wilks 2019), not the mean of per-forecast skill.
+SKILL_AGGREGATION = "ratio_of_means"
 
 
 def _exclude_years_for_forecast(
@@ -77,10 +84,24 @@ def _exclude_years_for_forecast(
 
 
 def _event_probability(
-    values: xr.DataArray, threshold: float, dim: str
+    values: xr.DataArray,
+    threshold: float,
+    dim: str,
+    weights: xr.DataArray | None = None,
 ) -> xr.DataArray:
-    events = xr.where(np.isfinite(values), values >= threshold, np.nan)
-    return events.mean(dim=dim, skipna=True)
+    """Probability that a member reaches ``threshold``, over finite members.
+
+    ``weights`` (same dims as ``values``) are member weights, such as the
+    likelihood weights of an SIS issue; ``None`` weights members equally.
+    """
+    finite = np.isfinite(values)
+    w = xr.ones_like(values, dtype=float) if weights is None else weights.astype(float)
+    w = w.where(finite & np.isfinite(w), 0.0)
+    hits = (values >= threshold) & finite
+    total = w.sum(dim=dim)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        probability = (w * hits).sum(dim=dim) / total
+    return probability.where(total > 0)
 
 
 def _binary_from_probability(
@@ -108,6 +129,16 @@ def _finite_ensemble(values: xr.DataArray, dim: str) -> xr.DataArray:
     return values.isel({dim: mask})
 
 
+def _require_plain_crps_for_weights(crps_method: str) -> None:
+    if crps_method != ESP_CRPS_METHOD:
+        raise ValueError(
+            f"crps_method={crps_method!r} cannot score a likelihood-weighted ensemble: "
+            f"only the plain weighted CRPS exists for unequal weights. Use "
+            f"crps_method={ESP_CRPS_METHOD!r} so every issue and the climatology "
+            "are scored with the same estimator."
+        )
+
+
 def _scalar_ensemble_crps(
     ensemble: xr.DataArray,
     observation: xr.DataArray,
@@ -120,6 +151,7 @@ def _scalar_ensemble_crps(
     obs_value = float(obs_values[0]) if obs_values.size == 1 else np.nan
     weights = member_weights(ensemble)
     if weights is not None:
+        _require_plain_crps_for_weights(crps_method)
         if not np.isfinite(obs_value):
             return xr.DataArray(np.nan)
         score = weighted_crps(
@@ -147,7 +179,7 @@ def _ensemble_crps(
     crps_method: str,
     preserve_dims: str | Sequence[str] | None = None,
 ) -> xr.DataArray:
-    """Fair CRPS, or probability-weighted CRPS when the ensemble carries likelihoods."""
+    """CRPS of an ensemble, using its likelihood weights when it carries them."""
     weights = member_weights(ensemble)
     if weights is None:
         return crps_for_ensemble(
@@ -157,6 +189,7 @@ def _ensemble_crps(
             method=crps_method,
             preserve_dims=preserve_dims,
         )
+    _require_plain_crps_for_weights(crps_method)
     other = [dim for dim in ensemble.dims if dim != member_dim]
     ordered = ensemble.transpose(*other, member_dim)
     observed = np.asarray(observation.values, dtype=float)
@@ -183,14 +216,51 @@ def _score_only(score: xr.DataArray) -> xr.DataArray:
     return score.reset_coords(drop=True)
 
 
+def _paired_valid(
+    score: xr.DataArray, score_ref: xr.DataArray
+) -> tuple[xr.DataArray, xr.DataArray]:
+    """Both arrays masked to the cases where both are finite."""
+    score, score_ref = xr.align(score, score_ref, join="inner")
+    valid = np.isfinite(score) & np.isfinite(score_ref)
+    return score.where(valid), score_ref.where(valid)
+
+
+def ratio_of_means_skill(
+    score: xr.DataArray,
+    score_ref: xr.DataArray,
+    dims: str | Sequence[str],
+) -> xr.DataArray:
+    """``1 - mean(score) / mean(score_ref)`` over ``dims``, on paired cases.
+
+    Only cases where both scores are finite enter either mean. The result is
+    NaN where the mean reference score is not positive. This is the standard
+    skill score of a verification set; the mean of per-case skill weights
+    each case by ``1 / score_ref`` and is not used.
+    """
+    reduce = [dims] if isinstance(dims, str) else list(dims)
+    score, score_ref = _paired_valid(score, score_ref)
+    reduce = [dim for dim in reduce if dim in score.dims]
+    mean_score = score.mean(reduce, skipna=True)
+    mean_ref = score_ref.mean(reduce, skipna=True)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        skill = 1.0 - mean_score / mean_ref
+    return skill.where(np.isfinite(mean_ref) & (mean_ref > 0))
+
+
 def _score_crps_group(
     forecasts: Sequence[EspPairedForecast],
     obs: xr.DataArray,
     *,
     exclude_verification_year: bool,
     crps_method: str,
-) -> tuple[xr.DataArray, xr.DataArray]:
+) -> tuple[xr.DataArray, xr.DataArray, xr.DataArray]:
+    """Daily CRPS, climatology CRPS and CRPSS for each forecast and lead.
+
+    The per-forecast CRPSS is a diagnostic. Aggregate skill comes from the
+    first two with ``ratio_of_means_skill``.
+    """
     crps_items: list[xr.DataArray] = []
+    ref_items: list[xr.DataArray] = []
     crpss_items: list[xr.DataArray] = []
     for forecast in forecasts:
         exclude = _exclude_years_for_forecast(forecast, exclude_verification_year)
@@ -216,12 +286,16 @@ def _score_crps_group(
         crpss = skill_score(crps, crps_ref)
         init = pd.Timestamp(forecast.init_time)
         crps_items.append(_score_only(crps).expand_dims(init_time=[init]))
+        ref_items.append(_score_only(crps_ref).expand_dims(init_time=[init]))
         crpss_items.append(_score_only(crpss).expand_dims(init_time=[init]))
     crps_by_init = xr.concat(crps_items, dim="init_time", join="outer").rename("crps")
+    ref_by_init = xr.concat(ref_items, dim="init_time", join="outer").rename(
+        "crps_ref"
+    )
     crpss_by_init = xr.concat(crpss_items, dim="init_time", join="outer").rename(
         "crpss"
     )
-    return crps_by_init, crpss_by_init
+    return crps_by_init, ref_by_init, crpss_by_init
 
 
 def _stack_peaks(
@@ -229,10 +303,18 @@ def _stack_peaks(
     obs: xr.DataArray,
     *,
     exclude_verification_year: bool,
-) -> tuple[xr.DataArray, xr.DataArray, xr.DataArray]:
+) -> tuple[xr.DataArray, xr.DataArray, xr.DataArray, xr.DataArray, bool]:
+    """Peaks over the horizon for every forecast, with member weights.
+
+    Returns forecast peaks, observed peaks, climatology peaks, member weights
+    (``(init_time, member)``, equal for unweighted issues, zero for absent
+    members) and whether any issue carries unequal likelihood weights.
+    """
     fcst_items: list[xr.DataArray] = []
     obs_items: list[xr.DataArray] = []
     climo_items: list[xr.DataArray] = []
+    weight_items: list[xr.DataArray] = []
+    any_weighted = False
     for forecast in forecasts:
         fcst_peak, obs_peak = peak_over_horizon(forecast.fcst, forecast.obs)
         climo_peak = climatology_window_peaks(
@@ -244,15 +326,27 @@ def _stack_peaks(
             ),
         )
         init = pd.Timestamp(forecast.init_time)
+        weights = member_weights(forecast.fcst)
+        any_weighted = any_weighted or weights is not None
+        n_member = int(fcst_peak.sizes[ENSEMBLE_DIM])
+        weight = xr.DataArray(
+            np.full(n_member, 1.0 / n_member) if weights is None else weights,
+            dims=(ENSEMBLE_DIM,),
+            coords={ENSEMBLE_DIM: fcst_peak[ENSEMBLE_DIM].values}
+            if ENSEMBLE_DIM in fcst_peak.coords
+            else None,
+        )
         # Likelihood-weighted issues carry a ``weight`` coordinate that equally
         # weighted (resampled) issues of an SIR run do not; drop it to stack.
         fcst_items.append(_score_only(fcst_peak).expand_dims(init_time=[init]))
         obs_items.append(_score_only(obs_peak).expand_dims(init_time=[init]))
         climo_items.append(_score_only(climo_peak).expand_dims(init_time=[init]))
+        weight_items.append(weight.expand_dims(init_time=[init]))
     fcst_peak = xr.concat(fcst_items, dim="init_time", join="outer")
     obs_peak = xr.concat(obs_items, dim="init_time", join="outer")
     climo_peak = xr.concat(climo_items, dim="init_time", join="outer")
-    return fcst_peak, obs_peak, climo_peak
+    weight = xr.concat(weight_items, dim="init_time", join="outer").fillna(0.0)
+    return fcst_peak, obs_peak, climo_peak, weight, any_weighted
 
 
 def _score_peak_group(
@@ -261,14 +355,16 @@ def _score_peak_group(
     *,
     exclude_verification_year: bool,
     crps_method: str,
-) -> tuple[xr.DataArray, xr.DataArray]:
-    """One peak-flow CRPS and CRPSS per forecast.
+) -> tuple[xr.DataArray, xr.DataArray, xr.DataArray]:
+    """Peak-flow CRPS, climatology CRPS and CRPSS for each forecast.
 
     The predictand is the maximum streamflow over the forecast horizon. The
     reference ensemble is the maximum observed streamflow in that same calendar
-    window of each other year. CRPSS is ``1 - CRPS / CRPS_ref`` for that forecast.
+    window of each other year. The per-forecast CRPSS ``1 - CRPS / CRPS_ref``
+    is a diagnostic; aggregate skill is ``ratio_of_means_skill``.
     """
     crps_items: list[xr.DataArray] = []
+    ref_items: list[xr.DataArray] = []
     crpss_items: list[xr.DataArray] = []
     for forecast in forecasts:
         fcst_peak, obs_peak = peak_over_horizon(forecast.fcst, forecast.obs)
@@ -295,18 +391,24 @@ def _score_peak_group(
         crpss = skill_score(crps, crps_ref)
         init = pd.Timestamp(forecast.init_time)
         crps_items.append(_score_only(crps).expand_dims(init_time=[init]))
+        ref_items.append(_score_only(crps_ref).expand_dims(init_time=[init]))
         crpss_items.append(_score_only(crpss).expand_dims(init_time=[init]))
     peak_crps = xr.concat(crps_items, dim="init_time", join="outer").rename("peak_crps")
+    peak_ref = xr.concat(ref_items, dim="init_time", join="outer").rename(
+        "peak_crps_ref"
+    )
     peak_crpss = xr.concat(crpss_items, dim="init_time", join="outer").rename(
         "peak_crpss"
     )
     peak_crps.attrs["long_name"] = "CRPS of peak streamflow over the forecast horizon"
     peak_crps.attrs["units"] = str(obs.attrs.get("units", "m3 s-1"))
     peak_crpss.attrs["long_name"] = (
-        "CRPSS of peak streamflow versus observational peak climatology"
+        "CRPSS of peak streamflow versus observational peak climatology, per forecast"
     )
     peak_crpss.attrs["units"] = "1"
-    return peak_crps, peak_crpss
+    peak_ref.attrs["long_name"] = "CRPS of the observational peak climatology"
+    peak_ref.attrs["units"] = peak_crps.attrs["units"]
+    return peak_crps, peak_ref, peak_crpss
 
 
 def _score_volume_group(
@@ -315,14 +417,16 @@ def _score_volume_group(
     *,
     exclude_verification_year: bool,
     crps_method: str,
-) -> tuple[xr.DataArray, xr.DataArray]:
-    """One water-volume CRPS and CRPSS per forecast.
+) -> tuple[xr.DataArray, xr.DataArray, xr.DataArray]:
+    """Water-volume CRPS, climatology CRPS and CRPSS for each forecast.
 
     The predictand is the total volume over the paired forecast days. The
     reference ensemble is the observed volume on those same calendar days in
-    each other year. CRPSS is ``1 - CRPS / CRPS_ref`` for that forecast.
+    each other year. The per-forecast CRPSS is a diagnostic; aggregate skill
+    is ``ratio_of_means_skill``.
     """
     crps_items: list[xr.DataArray] = []
+    ref_items: list[xr.DataArray] = []
     crpss_items: list[xr.DataArray] = []
     for forecast in forecasts:
         fcst_volume, obs_volume = volume_over_horizon(forecast.fcst, forecast.obs)
@@ -348,9 +452,13 @@ def _score_volume_group(
         crpss = skill_score(crps, crps_ref)
         init = pd.Timestamp(forecast.init_time)
         crps_items.append(_score_only(crps).expand_dims(init_time=[init]))
+        ref_items.append(_score_only(crps_ref).expand_dims(init_time=[init]))
         crpss_items.append(_score_only(crpss).expand_dims(init_time=[init]))
     volume_crps = xr.concat(crps_items, dim="init_time", join="outer").rename(
         "volume_crps"
+    )
+    volume_ref = xr.concat(ref_items, dim="init_time", join="outer").rename(
+        "volume_crps_ref"
     )
     volume_crpss = xr.concat(crpss_items, dim="init_time", join="outer").rename(
         "volume_crpss"
@@ -358,20 +466,30 @@ def _score_volume_group(
     volume_crps.attrs["long_name"] = "CRPS of water volume over the forecast horizon"
     volume_crps.attrs["units"] = VOLUME_UNIT
     volume_crpss.attrs["long_name"] = (
-        "CRPSS of water volume versus observational volume climatology"
+        "CRPSS of water volume versus observational volume climatology, per forecast"
     )
     volume_crpss.attrs["units"] = "1"
-    return volume_crps, volume_crpss
+    volume_ref.attrs["long_name"] = "CRPS of the observational volume climatology"
+    volume_ref.attrs["units"] = VOLUME_UNIT
+    return volume_crps, volume_ref, volume_crpss
 
 
-def _inits_with_a_score(scores: xr.DataArray, dim: str) -> xr.DataArray:
-    """Keep initializations that have a finite score, in chronological order."""
+def _inits_with_a_score(
+    scores: xr.DataArray, dim: str, reference: xr.DataArray | None = None
+) -> tuple[xr.DataArray, xr.DataArray | None]:
+    """Initializations with a finite score (and reference), in chronological order."""
     if dim not in scores.dims:
-        return scores
-    other = [name for name in scores.dims if name != dim]
+        return scores, reference
     finite = np.isfinite(scores)
+    if reference is not None:
+        scores, reference = _paired_valid(scores, reference)
+        finite = np.isfinite(scores)
+    other = [name for name in scores.dims if name != dim]
     keep = finite.any(dim=other) if other else finite
-    return scores.sel({dim: keep}).sortby(dim)
+    picked = scores.sel({dim: keep}).sortby(dim)
+    if reference is None:
+        return picked, None
+    return picked, reference.sel({dim: keep}).sortby(dim)
 
 
 def _nan_reduced(scores: xr.DataArray, reduce_dims: Sequence[str]) -> xr.DataArray:
@@ -397,6 +515,7 @@ def _confidence_bounds(
     scores: xr.DataArray,
     reductions: dict[str, tuple[str, ...]],
     *,
+    reference: xr.DataArray | None = None,
     dim: str = "init_time",
     block_size: int,
     n_iteration: int,
@@ -406,10 +525,14 @@ def _confidence_bounds(
 ) -> dict[str, tuple[xr.DataArray, xr.DataArray]]:
     """Percentile interval for each reduction after block-resampling ``dim``.
 
-    One resample is reused for every reduction of this score. Fewer than two
-    finite initializations leaves the bounds missing.
+    Without ``reference``, each reduction is the mean of ``scores``. With
+    ``reference``, it is the ratio-of-means skill
+    ``1 - mean(scores) / mean(reference)``, and the two are resampled with the
+    same blocks so each resample keeps forecasts paired with their reference.
+    One resample is reused for every reduction. Fewer than two finite
+    initializations leaves the bounds missing.
     """
-    sample = _inits_with_a_score(scores, dim)
+    sample, sample_ref = _inits_with_a_score(scores, dim, reference)
     n_inits = int(sample.sizes[dim]) if dim in sample.dims else 0
     if n_inits < 2 or n_iteration < 1:
         return {
@@ -420,20 +543,29 @@ def _confidence_bounds(
             for name, reduce_dims in reductions.items()
         }
     block = min(int(block_size), n_inits)
-    resampled = block_bootstrap(
-        sample,
-        blocks={dim: block},
-        n_iteration=int(n_iteration),
-        circular=circular,
-        seed=seed,
-    )
+    bootstrap_kwargs = {
+        "blocks": {dim: block},
+        "n_iteration": int(n_iteration),
+        "circular": circular,
+        "seed": seed,
+    }
+    if sample_ref is None:
+        resampled = block_bootstrap(sample, **bootstrap_kwargs)
+        resampled_ref = None
+    else:
+        resampled, resampled_ref = block_bootstrap(
+            [sample, sample_ref], **bootstrap_kwargs
+        )
     alpha = (1.0 - float(ci_level)) / 2.0
     bounds: dict[str, tuple[xr.DataArray, xr.DataArray]] = {}
     for name, reduce_dims in reductions.items():
-        reduced = resampled
-        for reduce_dim in reduce_dims:
-            if reduce_dim in reduced.dims:
-                reduced = reduced.mean(reduce_dim, skipna=True)
+        if resampled_ref is None:
+            reduced = resampled
+            for reduce_dim in reduce_dims:
+                if reduce_dim in reduced.dims:
+                    reduced = reduced.mean(reduce_dim, skipna=True)
+        else:
+            reduced = ratio_of_means_skill(resampled, resampled_ref, reduce_dims)
         lower = _drop_quantile(reduced.quantile(alpha, dim="iteration", skipna=True))
         upper = _drop_quantile(
             reduced.quantile(1.0 - alpha, dim="iteration", skipna=True)
@@ -480,7 +612,23 @@ def _score_threshold_group(
     *,
     event_probability_threshold: float,
     fair_brier: bool,
+    fcst_weights: xr.DataArray | None = None,
+    any_weighted: bool = False,
 ) -> xr.Dataset:
+    """Brier score and skill, POD and FAR for each return-period threshold.
+
+    Event probabilities use ``fcst_weights``, so a likelihood-weighted issue
+    is scored on the distribution it issues. The plain Brier score of those
+    probabilities is used unless ``fair_brier``; the fair correction exists
+    only for equally weighted members, so it is refused when any issue in
+    the group carries likelihood weights. Brier skill is a ratio of means.
+    """
+    if fair_brier and any_weighted:
+        raise ValueError(
+            "fair_brier=True cannot score likelihood-weighted issues: the fair "
+            "correction is defined only for equally weighted members. Set "
+            "fair_brier: false so every issue uses the plain Brier score."
+        )
     yp_values = [
         float(thresholds.sel(return_period=t))
         for t in thresholds["return_period"].values
@@ -489,19 +637,6 @@ def _score_threshold_group(
         int(t) if float(t).is_integer() else float(t)
         for t in thresholds["return_period"].values
     ]
-    bs = brier_score_for_ensemble(
-        fcst_peak,
-        obs_peak,
-        yp_values,
-        ensemble_member_dim=ENSEMBLE_DIM,
-        fair_correction=fair_brier,
-        reduce_dims="init_time",
-    )
-    bs = (
-        bs.assign_coords(threshold=("threshold", np.asarray(return_periods)))
-        .rename({"threshold": "return_period"})
-        .rename("bs")
-    )
 
     p_clim_vars = []
     p_fcst_vars = []
@@ -511,7 +646,7 @@ def _score_threshold_group(
     for period, yp in zip(return_periods, yp_values):
         p_clim = _event_probability(climo_peak, yp, CLIMO_MEMBER_DIM)
         obs_event = _binary_obs_event(obs_peak, yp).astype(float)
-        p_fcst = _event_probability(fcst_peak, yp, ENSEMBLE_DIM)
+        p_fcst = _event_probability(fcst_peak, yp, ENSEMBLE_DIM, fcst_weights)
         fcst_bin = _binary_from_probability(p_fcst, event_probability_threshold)
         obs_bin = _binary_obs_event(obs_peak, yp)
         pod = probability_of_detection(fcst_bin, obs_bin, reduce_dims="init_time")
@@ -530,14 +665,36 @@ def _score_threshold_group(
         "event_observed"
     )
     event_probability.attrs["long_name"] = (
-        "fraction of ensemble members whose peak flow exceeds the return-period threshold"
+        "probability (member-weighted) that the peak flow exceeds the "
+        "return-period threshold"
     )
     event_observed.attrs["long_name"] = (
         "observed peak flow exceeds the return-period threshold"
     )
-    bs_ref = brier_score(p_clim, event_observed, reduce_dims="init_time").rename(
-        "bs_ref"
-    )
+    if fair_brier:
+        bs = brier_score_for_ensemble(
+            fcst_peak,
+            obs_peak,
+            yp_values,
+            ensemble_member_dim=ENSEMBLE_DIM,
+            fair_correction=True,
+            reduce_dims="init_time",
+        )
+        bs = (
+            bs.assign_coords(threshold=("threshold", np.asarray(return_periods)))
+            .rename({"threshold": "return_period"})
+            .rename("bs")
+        )
+    else:
+        bs = brier_score(
+            event_probability, event_observed, reduce_dims="init_time"
+        ).rename("bs")
+    # The reference is scored on the same issues as the forecast.
+    bs_ref = brier_score(
+        p_clim.where(np.isfinite(event_probability)),
+        event_observed,
+        reduce_dims="init_time",
+    ).rename("bs_ref")
     bss = skill_score(bs, bs_ref).rename("bss")
     pod = xr.concat(pod_vars, dim="return_period").rename("pod")
     far = xr.concat(far_vars, dim="return_period").rename("far")
@@ -639,6 +796,10 @@ def _score_rank_histogram_group(
     combined.attrs["long_name"] = (
         "relative frequency of the observation rank in the ensemble"
     )
+    combined.attrs["weighting"] = (
+        "equally weighted members; likelihood weights are ignored. Use the "
+        "weighted PIT histogram for likelihood-weighted (SIS) issues."
+    )
     return combined, int(total)
 
 
@@ -650,8 +811,8 @@ def compute_esp_metrics(
     return_periods: Sequence[float] = DEFAULT_RETURN_PERIODS,
     event_probability_threshold: float = 0.5,
     exclude_verification_year: bool = True,
-    crps_method: str = DEFAULT_CRPS_METHOD,
-    fair_brier: bool = True,
+    crps_method: str = ESP_CRPS_METHOD,
+    fair_brier: bool = False,
     score_peak: bool = False,
     score_volume: bool = True,
     bootstrap_iterations: int = DEFAULT_BOOTSTRAP_ITERATIONS,
@@ -662,10 +823,17 @@ def compute_esp_metrics(
 ) -> xr.Dataset:
     """Score ESP forecasts and aggregate by forecast-initiation month.
 
+    Every skill score is a ratio of means over the forecasts of a month:
+    ``crpss = 1 - mean(CRPS) / mean(CRPS_ref)`` for each lead, and
+    ``crpss_mean`` pools issues and leads the same way. ``crps_ref`` holds the
+    climatology CRPS behind it. Every ensemble, forecast and climatology, is
+    scored with the plain (ECDF) CRPS unless ``crps_method`` says otherwise,
+    and likelihood-weighted issues require it.
+
     When ``score_peak`` is true, also score the maximum streamflow over each
-    forecast horizon: one CRPS and one CRPSS per forecast, referenced to the
-    observed peak in the same calendar window of other years. Month means of
-    those scores are the mean across forecasts, matching the lead-time CRPSS.
+    forecast horizon, referenced to the observed peak in the same calendar
+    window of other years. ``peak_crps`` and ``peak_crpss`` are per forecast
+    (diagnostics); ``peak_crpss_mean`` is the ratio-of-means skill.
 
     When ``score_volume`` is true, score the total water volume over the paired
     days the same way. The reference ensemble is the observed volume on those
@@ -673,18 +841,21 @@ def compute_esp_metrics(
 
     ``bootstrap_iterations`` above zero adds a circular block-bootstrap
     percentile interval for each CRPS and CRPSS that is averaged over
-    initialization time. Lead time is not resampled. The point estimates are
-    the original means. Set ``bootstrap_iterations`` to zero to skip the
-    intervals.
+    initialization time. Lead time is not resampled. Forecast and reference
+    CRPS are resampled together, and each skill interval is that of the ratio
+    of means. The point estimates use all forecasts. Set
+    ``bootstrap_iterations`` to zero to skip the intervals.
 
     ``event_probability`` is the fraction of finite ensemble members whose peak
     exceeds each return-period threshold, and ``event_observed`` is the matching
     binary observation. Those two fields are the inputs to the reliability
-    diagram and ROC curve. The fair-Brier correction is applied only to ``bs``.
+    diagram and ROC curve. Event probabilities use the member weights of
+    likelihood-weighted issues. ``fair_brier`` (equal weights only) applies
+    the fair correction to ``bs``.
 
     ``rank_histogram`` is the relative frequency of the observation's rank in
     the ensemble at each lead, pooled over forecasts that share an initiation
-    month. A lead is omitted when the observation or any ensemble member is
+    month. It treats members as equally weighted. A lead is omitted when the observation or any ensemble member is
     missing. ``rank_histogram_n`` is the number of leads that entered the histogram.
     """
     if not forecasts:
@@ -708,15 +879,21 @@ def compute_esp_metrics(
 
     month_datasets: list[xr.Dataset] = []
     for init_month, group in grouped.items():
-        crps_by_init, crpss_by_init = _score_crps_group(
+        crps_by_init, crps_ref_by_init, _ = _score_crps_group(
             group,
             obs,
             exclude_verification_year=exclude_verification_year,
             crps_method=crps_method,
         )
-        crps = crps_by_init.mean("init_time", skipna=True).rename("crps")
-        crpss = crpss_by_init.mean("init_time", skipna=True).rename("crpss")
-        fcst_peak, obs_peak, climo_peak = _stack_peaks(
+        crps_paired, crps_ref_paired = _paired_valid(crps_by_init, crps_ref_by_init)
+        crps = crps_paired.mean("init_time", skipna=True).rename("crps")
+        crps_ref = crps_ref_paired.mean("init_time", skipna=True).rename("crps_ref")
+        crpss = ratio_of_means_skill(crps_by_init, crps_ref_by_init, "init_time").rename(
+            "crpss"
+        )
+        crps_ref.attrs["long_name"] = "mean CRPS of the observational climatology"
+        crpss.attrs["long_name"] = "CRPSS by lead: 1 - mean CRPS / mean climatology CRPS"
+        fcst_peak, obs_peak, climo_peak, peak_weights, any_weighted = _stack_peaks(
             group,
             obs,
             exclude_verification_year=exclude_verification_year,
@@ -728,15 +905,20 @@ def compute_esp_metrics(
             selected,
             event_probability_threshold=event_probability_threshold,
             fair_brier=fair_brier,
+            fcst_weights=peak_weights,
+            any_weighted=any_weighted,
         )
         rank_hist, rank_n = _score_rank_histogram_group(group)
         n_pairs = int(sum(item.n_pairs for item in group))
         n_members = int(max(item.n_members for item in group))
         month_vars: dict[str, xr.DataArray] = {
             "crps": crps,
+            "crps_ref": crps_ref,
             "crpss": crpss,
-            "crps_mean": crps.mean("lead", skipna=True).rename("crps_mean"),
-            "crpss_mean": crpss.mean("lead", skipna=True).rename("crpss_mean"),
+            "crps_mean": crps_paired.mean(skipna=True).rename("crps_mean"),
+            "crpss_mean": ratio_of_means_skill(
+                crps_by_init, crps_ref_by_init, ("init_time", "lead")
+            ).rename("crpss_mean"),
             "rank_histogram": rank_hist,
             "rank_histogram_n": xr.DataArray(rank_n, name="rank_histogram_n"),
         }
@@ -744,7 +926,7 @@ def compute_esp_metrics(
             month_vars.update(
                 _interval_variables(
                     _confidence_bounds(
-                        crps_by_init,
+                        crps_paired,
                         {
                             "crps": ("init_time",),
                             "crps_mean": ("init_time", "lead"),
@@ -758,90 +940,61 @@ def compute_esp_metrics(
             month_vars.update(
                 _interval_variables(
                     _confidence_bounds(
-                        crpss_by_init,
+                        crps_by_init,
                         {
                             "crpss": ("init_time",),
                             "crpss_mean": ("init_time", "lead"),
                         },
+                        reference=crps_ref_by_init,
                         **bootstrap_kwargs,
                     ),
                     units={"crpss": "1", "crpss_mean": "1"},
                     ci_level=float(bootstrap_ci_level),
                 )
             )
+        horizon_scores = []
         if score_peak:
-            peak_crps, peak_crpss = _score_peak_group(
-                group,
-                obs,
-                exclude_verification_year=exclude_verification_year,
-                crps_method=crps_method,
-            )
-            month_vars["peak_crps"] = peak_crps
-            month_vars["peak_crpss"] = peak_crpss
-            month_vars["peak_crps_mean"] = peak_crps.mean(
-                "init_time", skipna=True
-            ).rename("peak_crps_mean")
-            month_vars["peak_crpss_mean"] = peak_crpss.mean(
-                "init_time", skipna=True
-            ).rename("peak_crpss_mean")
-            if bootstrap_iterations > 0:
-                month_vars.update(
-                    _interval_variables(
-                        _confidence_bounds(
-                            peak_crps,
-                            {"peak_crps_mean": ("init_time",)},
-                            **bootstrap_kwargs,
-                        ),
-                        units={"peak_crps_mean": flow_units},
-                        ci_level=float(bootstrap_ci_level),
-                    )
-                )
-                month_vars.update(
-                    _interval_variables(
-                        _confidence_bounds(
-                            peak_crpss,
-                            {"peak_crpss_mean": ("init_time",)},
-                            **bootstrap_kwargs,
-                        ),
-                        units={"peak_crpss_mean": "1"},
-                        ci_level=float(bootstrap_ci_level),
-                    )
-                )
+            horizon_scores.append(("peak", _score_peak_group, flow_units))
         if score_volume:
-            volume_crps, volume_crpss = _score_volume_group(
+            horizon_scores.append(("volume", _score_volume_group, VOLUME_UNIT))
+        for prefix, scorer, unit in horizon_scores:
+            per_crps, per_ref, per_crpss = scorer(
                 group,
                 obs,
                 exclude_verification_year=exclude_verification_year,
                 crps_method=crps_method,
             )
-            month_vars["volume_crps"] = volume_crps
-            month_vars["volume_crpss"] = volume_crpss
-            month_vars["volume_crps_mean"] = volume_crps.mean(
+            paired_crps, paired_ref = _paired_valid(per_crps, per_ref)
+            month_vars[f"{prefix}_crps"] = per_crps
+            month_vars[f"{prefix}_crps_ref"] = per_ref
+            month_vars[f"{prefix}_crpss"] = per_crpss
+            month_vars[f"{prefix}_crps_mean"] = paired_crps.mean(
                 "init_time", skipna=True
-            ).rename("volume_crps_mean")
-            month_vars["volume_crpss_mean"] = volume_crpss.mean(
-                "init_time", skipna=True
-            ).rename("volume_crpss_mean")
+            ).rename(f"{prefix}_crps_mean")
+            month_vars[f"{prefix}_crpss_mean"] = ratio_of_means_skill(
+                per_crps, per_ref, "init_time"
+            ).rename(f"{prefix}_crpss_mean")
             if bootstrap_iterations > 0:
                 month_vars.update(
                     _interval_variables(
                         _confidence_bounds(
-                            volume_crps,
-                            {"volume_crps_mean": ("init_time",)},
+                            paired_crps,
+                            {f"{prefix}_crps_mean": ("init_time",)},
                             **bootstrap_kwargs,
                         ),
-                        units={"volume_crps_mean": VOLUME_UNIT},
+                        units={f"{prefix}_crps_mean": unit},
                         ci_level=float(bootstrap_ci_level),
                     )
                 )
                 month_vars.update(
                     _interval_variables(
                         _confidence_bounds(
-                            volume_crpss,
-                            {"volume_crpss_mean": ("init_time",)},
+                            per_crps,
+                            {f"{prefix}_crpss_mean": ("init_time",)},
+                            reference=per_ref,
                             **bootstrap_kwargs,
                         ),
-                        units={"volume_crpss_mean": "1"},
+                        units={f"{prefix}_crpss_mean": "1"},
                         ci_level=float(bootstrap_ci_level),
                     )
                 )
@@ -868,6 +1021,8 @@ def compute_esp_metrics(
     metrics.attrs["exclude_verification_year"] = str(exclude_verification_year)
     metrics.attrs["return_periods"] = ",".join(str(t) for t in return_periods)
     metrics.attrs["skill_reference"] = "observational streamflow climatology"
+    metrics.attrs["skill_aggregation"] = SKILL_AGGREGATION
+    metrics.attrs["event_probability_weighting"] = "member likelihood weights"
     metrics.attrs["binary_event"] = "peak-over-horizon"
     metrics.attrs["score_peak"] = str(bool(score_peak))
     if score_peak:
@@ -972,6 +1127,7 @@ def esp_metrics_to_dict(metrics: xr.Dataset) -> dict[str, Any]:
             )
             entry["peak_crps"] = _scores_by_init(row, "peak_crps")
             entry["peak_crpss"] = _scores_by_init(row, "peak_crpss")
+            entry["peak_crps_ref"] = _scores_by_init(row, "peak_crps_ref")
             _put_interval(entry, row, "peak_crps_mean")
             _put_interval(entry, row, "peak_crpss_mean")
         if "volume_crps" in row:
@@ -983,6 +1139,7 @@ def esp_metrics_to_dict(metrics: xr.Dataset) -> dict[str, Any]:
             )
             entry["volume_crps"] = _scores_by_init(row, "volume_crps")
             entry["volume_crpss"] = _scores_by_init(row, "volume_crpss")
+            entry["volume_crps_ref"] = _scores_by_init(row, "volume_crps_ref")
             _put_interval(entry, row, "volume_crps_mean")
             _put_interval(entry, row, "volume_crpss_mean")
         by_month[month] = entry
@@ -1026,8 +1183,8 @@ def evaluate_esp_run(
     return_periods: Sequence[float] = DEFAULT_RETURN_PERIODS,
     event_probability_threshold: float = 0.5,
     exclude_verification_year: bool = True,
-    crps_method: str = DEFAULT_CRPS_METHOD,
-    fair_brier: bool = True,
+    crps_method: str = ESP_CRPS_METHOD,
+    fair_brier: bool = False,
     score_peak: bool = False,
     score_volume: bool = True,
     bootstrap_iterations: int = DEFAULT_BOOTSTRAP_ITERATIONS,
@@ -1200,8 +1357,8 @@ def _load_esp_eval_config(config_path: str | Path) -> dict[str, Any]:
         "exclude_verification_year": _as_bool(
             raw.get("exclude_verification_year"), True
         ),
-        "crps_method": str(raw.get("crps_method", DEFAULT_CRPS_METHOD)),
-        "fair_brier": _as_bool(raw.get("fair_brier"), True),
+        "crps_method": str(raw.get("crps_method", ESP_CRPS_METHOD)),
+        "fair_brier": _as_bool(raw.get("fair_brier"), False),
         "score_peak": _as_bool(raw.get("score_peak"), False),
         "score_volume": _as_bool(raw.get("score_volume"), True),
         "bootstrap_iterations": int(

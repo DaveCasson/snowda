@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from snowda.core.particle_filter import weighted_crps_rows
 from snowda.evaluation.weights import weighted_mean, weighted_variance
 
 PIT_BINS = 10
@@ -21,23 +22,11 @@ def weighted_crps(values: np.ndarray, weights: np.ndarray, obs: np.ndarray) -> n
 
     ``CRPS = sum_i w_i |x_i - y| - 0.5 sum_ij w_i w_j |x_i - x_j|``
     (Gneiting and Raftery 2007, Eq. 21, with weights). With one member this
-    is the absolute error. It is the plain, not the "fair", estimator: the
-    fair correction is undefined for one member and for unequal weights.
+    is the absolute error. It is the plain, not the "fair", estimator, and
+    the ESP forecast scores use the same one (``weighted_crps_rows``), so
+    historic and forecast CRPS are on one scale.
     """
-    data = np.asarray(values, dtype=float)
-    y = np.asarray(obs, dtype=float)
-    w = np.nan_to_num(np.asarray(weights, dtype=float))
-    filled = np.where(np.isfinite(data), data, 0.0)
-    accuracy = np.sum(w * np.abs(filled - y[:, None]), axis=1)
-    order = np.argsort(filled, axis=1)
-    x_sorted = np.take_along_axis(filled, order, axis=1)
-    w_sorted = np.take_along_axis(w, order, axis=1)
-    cumulative = np.cumsum(w_sorted, axis=1)
-    # 0.5 * sum_ij w_i w_j |x_i - x_j| = sum_i w_i x_i (2 W_i - w_i - 1)
-    spread = np.sum(w_sorted * x_sorted * (2.0 * cumulative - w_sorted - 1.0), axis=1)
-    crps = accuracy - spread
-    valid = np.isfinite(y) & (np.isfinite(data).any(axis=1))
-    return np.where(valid, crps, np.nan)
+    return weighted_crps_rows(values, weights, obs)
 
 
 def weighted_pit(

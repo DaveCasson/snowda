@@ -529,8 +529,10 @@ def weighted_crps(
     """Probability-weighted CRPS, one score per row.
 
     ``values`` has shape ``(row, member)`` and ``observed`` one value per row.
-    ``CRPS = E|X - y| - 0.5 E|X - X'|`` with the member weights. A row with no
-    finite members, or a missing observation, scores NaN.
+    ``CRPS = E|X - y| - 0.5 E|X - X'|`` with the member weights, which are
+    renormalised on each row over the finite members with positive weight.
+    A row with no such member, or a missing observation, scores NaN. This is
+    the plain (ECDF) estimator; ``weighted_crps_rows`` does the arithmetic.
     """
     data = np.asarray(values, dtype=float)
     if data.ndim == 1:
@@ -543,20 +545,37 @@ def weighted_crps(
     member_weights = np.asarray(weights, dtype=float)
     if member_weights.shape != (data.shape[1],):
         raise ValueError("weights must have one value per member.")
-    scores = np.empty(data.shape[0], dtype=float)
-    for row in range(data.shape[0]):
-        finite = np.isfinite(data[row]) & np.isfinite(member_weights) & (member_weights > 0)
-        if not np.isfinite(target[row]) or not finite.any():
-            scores[row] = np.nan
-            continue
-        sample = data[row, finite]
-        sample_weights = member_weights[finite]
-        sample_weights = sample_weights / sample_weights.sum()
-        absolute_error = np.sum(sample_weights * np.abs(sample - target[row]))
-        spread = np.abs(sample[:, None] - sample[None, :])
-        pair = 0.5 * np.sum(sample_weights[:, None] * spread * sample_weights[None, :])
-        scores[row] = absolute_error - pair
-    return scores
+    usable = np.isfinite(data) & np.isfinite(member_weights) & (member_weights > 0)
+    w = np.where(usable, member_weights, 0.0)
+    total = w.sum(axis=1, keepdims=True)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        w = np.where(total > 0, w / total, 0.0)
+    scores = weighted_crps_rows(np.where(usable, data, np.nan), w, target)
+    return np.where(total[:, 0] > 0, scores, np.nan)
+
+
+def weighted_crps_rows(values: np.ndarray, weights: np.ndarray, obs: np.ndarray) -> np.ndarray:
+    """Plain CRPS of a weighted empirical distribution, one value per row.
+
+    ``values`` and ``weights`` are ``(row, member)``. Each row of ``weights``
+    must already sum to one with zero on missing members. Uses the sorted form
+    ``0.5 sum_ij w_i w_j |x_i - x_j| = sum_i w_i x_i (2 W_i - w_i - 1)``, so a
+    row costs ``O(m log m)``. A row with no finite member or a missing
+    observation is NaN. Every weighted CRPS in snowda comes from here.
+    """
+    data = np.asarray(values, dtype=float)
+    y = np.asarray(obs, dtype=float)
+    w = np.nan_to_num(np.asarray(weights, dtype=float))
+    filled = np.where(np.isfinite(data), data, 0.0)
+    accuracy = np.sum(w * np.abs(filled - y[:, None]), axis=1)
+    order = np.argsort(filled, axis=1)
+    x_sorted = np.take_along_axis(filled, order, axis=1)
+    w_sorted = np.take_along_axis(w, order, axis=1)
+    cumulative = np.cumsum(w_sorted, axis=1)
+    spread = np.sum(w_sorted * x_sorted * (2.0 * cumulative - w_sorted - 1.0), axis=1)
+    crps = accuracy - spread
+    valid = np.isfinite(y) & (np.isfinite(data).any(axis=1))
+    return np.where(valid, crps, np.nan)
 
 
 def resampling_rng(seed: Optional[int], when: datetime) -> np.random.Generator:

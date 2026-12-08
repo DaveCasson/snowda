@@ -69,7 +69,7 @@ LABELS = {
     "crps_mean": "Mean CRPS (m³/s)",
     "volume_crps": "Volume CRPS (m³)",
     "peak_crps": "Peak CRPS (m³/s)",
-    "crpss_mean": "CRPSS (mean over leads)",
+    "crpss_mean": "CRPSS (pooled over issues and leads)",
     "volume_crpss_mean": "Volume CRPSS",
     "peak_crpss_mean": "Peak CRPSS",
     "volume_spread_skill": "Volume spread / skill",

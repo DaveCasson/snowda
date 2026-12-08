@@ -700,3 +700,40 @@ def test_esp_metrics_accept_a_mix_of_weighted_and_equal_issues():
                                   score_peak=True, score_volume=True)
     assert int(metrics["n_forecasts"].sum()) == 4
     assert np.isfinite(metrics["crps_mean"].values).all()
+
+
+def test_core_and_evaluation_weighted_crps_agree():
+    from snowda.core.particle_filter import weighted_crps as core_weighted_crps
+
+    rng = np.random.default_rng(4)
+    values = rng.gamma(2.0, 10.0, size=(25, 6))
+    values[3, 2] = np.nan
+    raw = rng.random(6)
+    raw[4] = 0.0
+    obs = rng.gamma(2.0, 10.0, size=25)
+    core = core_weighted_crps(values, raw, obs)
+    evaluation = weighted_crps(values, effective_weights(values, np.where(raw > 0, raw, 0.0)), obs)
+    np.testing.assert_allclose(core, evaluation, rtol=1e-12)
+    expected = _brute_crps(
+        values[3, [0, 1, 3, 5]], raw[[0, 1, 3, 5]] / raw[[0, 1, 3, 5]].sum(), obs[3]
+    )
+    assert core[3] == pytest.approx(expected)
+
+
+def test_issue_summary_skill_is_a_ratio_of_means():
+    from snowda.evaluation.forecast import ratio_of_means
+
+    rows = pd.DataFrame(
+        {
+            "volume_crps": [1.0, 1.0, np.nan],
+            "volume_crps_ref": [2.0, 10.0, 3.0],
+            "crps_mean": [1.0, 4.0, 2.0],
+            "crps_ref_mean": [2.0, 5.0, 4.0],
+            "n_lead_scored": [10, 30, 0],
+        }
+    )
+    mean, mean_ref, skill = ratio_of_means(rows, "volume_crps", "volume_crps_ref")
+    assert (mean, mean_ref) == (1.0, 6.0)
+    assert skill == pytest.approx(1.0 - 1.0 / 6.0)
+    _, _, weighted = ratio_of_means(rows, "crps_mean", "crps_ref_mean", "n_lead_scored")
+    assert weighted == pytest.approx(1.0 - (10 + 120) / (20 + 150))
