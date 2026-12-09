@@ -4,7 +4,7 @@
 #SBATCH -o /home/x-dcasson/GitRepos/snowda/shell_scripts/logs/%x-%j.out
 #SBATCH -e /home/x-dcasson/GitRepos/snowda/shell_scripts/logs/%x-%j.err
 #SBATCH -N 1
-#SBATCH --time=1-00:00:00
+#SBATCH --time=2-00:00:00
 
 # Run any snowda case on Anvil. `run_mode` in the YAML picks the workflow, so
 # this one script replaces the per-workflow ones for configs that set it.

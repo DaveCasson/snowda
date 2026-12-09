@@ -218,6 +218,29 @@ def test_unfinished_reference_skips_bias_correction_but_keeps_raw_scores(tmp_pat
     assert not (run_dir / "evaluation" / "forecast_bc").exists()
 
 
+def test_bias_correction_accepts_equivalent_flow_unit_spellings(tmp_path: Path):
+    """mizuRoute writes ``m3/s``; the historic reference is stored as ``m3 s-1``."""
+    output_dir = tmp_path / "esp_open_loop"
+    run_dir = output_dir / "20260101T000000Z"
+    _write_historic_ensemble(run_dir)
+    _write_esp(run_dir, [pd.Timestamp("2002-03-01")], units="m3/s")
+    _provenance(run_dir, "esp_open_loop")
+    cfg = _config(
+        tmp_path,
+        _write_obs(tmp_path),
+        evaluation={
+            "figures": False,
+            "forecast": {"bootstrap_iterations": 0, "return_periods": [2]},
+            "bias_correction": {"reference_run_dir": str(output_dir), "min_years": 2},
+        },
+    )
+    record = evaluate_run(run_dir, cfg)
+    assert record["bias_corrected"] is True
+    factors = xr.open_dataset(run_dir / "evaluation" / "forecast_bc" / "bc_factors.nc")
+    assert factors["factor"].attrs["units"] == "1"
+    assert factors["obs_climatology"].attrs["units"] == "m3 s-1"
+
+
 def test_open_loop_run_is_its_own_reference_while_being_evaluated(tmp_path: Path):
     output_dir = tmp_path / "esp_open_loop"
     run_dir = output_dir / "20260101T000000Z"

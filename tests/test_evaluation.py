@@ -187,7 +187,13 @@ def _hydrograph(times: pd.DatetimeIndex) -> np.ndarray:
     return 20.0 + 400.0 * year_factor * np.exp(-0.5 * ((day - 165.0) / 25.0) ** 2)
 
 
-def _write_mizuroute(path: Path, times: pd.DatetimeIndex, values: np.ndarray) -> None:
+def _write_mizuroute(
+    path: Path,
+    times: pd.DatetimeIndex,
+    values: np.ndarray,
+    *,
+    units: str = "m3 s-1",
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     xr.Dataset(
         {
@@ -195,7 +201,7 @@ def _write_mizuroute(path: Path, times: pd.DatetimeIndex, values: np.ndarray) ->
                 np.asarray(values, dtype=float).reshape(len(times), 1),
                 dims=("time", "seg"),
                 coords={"time": times, "seg": [0]},
-                attrs={"units": "m3 s-1"},
+                attrs={"units": units},
             )
         }
     ).to_netcdf(path)
@@ -253,7 +259,9 @@ def _write_assimilation(run_dir: Path, *, resampled: bool = False) -> list[pd.Ti
     return dates
 
 
-def _write_esp(run_dir: Path, issues: list[pd.Timestamp]) -> None:
+def _write_esp(
+    run_dir: Path, issues: list[pd.Timestamp], *, units: str = "m3 s-1"
+) -> None:
     for issue in issues:
         times = pd.date_range(issue, f"{issue.year}-07-31", freq="D")
         for i, scale in enumerate((0.9, 1.0, 1.1)):
@@ -267,6 +275,7 @@ def _write_esp(run_dir: Path, issues: list[pd.Timestamp]) -> None:
                 / f"mizuroute_{1990 + i}.nc",
                 times,
                 scale * _hydrograph(times),
+                units=units,
             )
 
 

@@ -188,6 +188,57 @@ def test_forecast_tables(results: Path):
     skill = C.lead_skill_against_reference(runs)
     assert set(skill["method"]) == {C.SIS}
     assert (skill["skill_vs_reference"] > 0).mean() > 0.5
+    assert C.bias_corrected_forecast_runs(runs) == {}
+    assert C.bias_correction_effect(runs, ["volume_error_pct"]).empty
+
+
+def test_bias_corrected_scores_are_used_when_present(tmp_path: Path):
+    run_dir = tmp_path / "ross_esp_open_loop" / "20260101T000000Z"
+    (run_dir / "evaluation" / "forecast").mkdir(parents=True)
+    (run_dir / "evaluation" / "forecast_bc").mkdir()
+    (run_dir / "provenance.json").write_text(json.dumps({"run_mode": "esp_open_loop"}))
+    (run_dir / "evaluation" / "evaluation.json").write_text(
+        json.dumps({"run_mode": "esp_open_loop", "bias_corrected": True})
+    )
+    raw = pd.DataFrame(
+        {
+            "init_time": pd.to_datetime(["2001-03-01", "2001-03-01", "2002-04-01"]),
+            "init_month": ["03-01", "03-01", "04-01"],
+            "volume_error_pct": [10.0, -8.0, 4.0],
+            "crps_mean": [5.0, 6.0, 7.0],
+        }
+    )
+    # Two March issues need distinct times for the pair key.
+    raw.loc[1, "init_time"] = pd.Timestamp("2002-03-01")
+    raw.to_csv(run_dir / "evaluation" / "forecast" / "scores_by_issue.csv", index=False)
+    corrected = raw.copy()
+    corrected["volume_error_pct"] = [1.0, -2.0, 4.0]
+    corrected["crps_mean"] = [4.0, 5.0, 9.0]
+    corrected.to_csv(run_dir / "evaluation" / "forecast_bc" / "scores_by_issue.csv", index=False)
+    (run_dir / "evaluation" / "forecast_bc" / "summary.json").write_text(
+        json.dumps(
+            {
+                "by_issue_month": {"03-01": {"n_forecasts": 2, "crpss_mean": 0.2}},
+                "bias_correction": {"factor_range": [0.8, 1.2], "reference_run_dir": str(run_dir)},
+            }
+        )
+    )
+
+    runs = C.discover_runs(tmp_path)
+    inventory = C.inventory(runs)
+    assert bool(inventory.loc["ross_esp_open_loop", "bias_corrected"])
+    corrected_runs = C.bias_corrected_forecast_runs(runs)
+    assert list(corrected_runs) == [C.OPEN_LOOP]
+    assert corrected_runs[C.OPEN_LOOP].forecast_summary["bias_correction"]["factor_range"] == [0.8, 1.2]
+    effect = C.bias_correction_effect(runs, ["volume_error_pct", "crps_mean"])
+    march = effect.set_index(["init_month", "metric"])
+    # |10| and |-8| move to |1| and |-2|: mean gain in distance to zero is 7.5.
+    assert march.loc[("03-01", "volume_error_pct"), "mean_improvement"] == pytest.approx(7.5)
+    assert march.loc[("03-01", "volume_error_pct"), "n"] == 2
+    # CRPS falls by 1 on both March issues.
+    assert march.loc[("03-01", "crps_mean"), "mean_improvement"] == pytest.approx(1.0)
+    # April CRPS rises, so the correction is worse.
+    assert march.loc[("04-01", "crps_mean"), "mean_improvement"] == pytest.approx(-2.0)
 
 
 # ---- figures ----------------------------------------------------------------

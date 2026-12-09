@@ -197,7 +197,8 @@ def pair_ensemble_streamflow(
         fcst = _resample_mean(fcst, rule)
         obs = _resample_mean(obs, rule)
     template = fcst.isel({ENSEMBLE_DIM: 0}, drop=True)
-    _, obs = _maybe_convert_units(template, obs)
+    template, obs = _maybe_convert_units(template, obs)
+    # ``m3/s`` and ``m3 s-1`` are the same unit; keep the canonical spelling.
     fcst.attrs["units"] = template.attrs.get("units", STREAMFLOW_UNIT)
     fcst, obs = xr.align(fcst, obs, join="inner")
     member_ok = np.isfinite(fcst).any(dim=ENSEMBLE_DIM)

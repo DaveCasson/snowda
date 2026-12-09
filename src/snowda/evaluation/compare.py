@@ -8,6 +8,11 @@ runs are compared on the water years they share, forecast runs on the issue
 dates they share. A difference is always ``run - reference`` in the score's
 own units; ``improvement`` flips the sign for scores where lower is better,
 so a positive improvement always means the run did better.
+
+Forecast scores are the raw ESP scores in ``evaluation/forecast/``. When a run
+was scored with the leave-one-out day-of-year correction, the same tables for
+the corrected traces are in ``evaluation/forecast_bc/`` and are used only when
+that folder is present.
 """
 
 from __future__ import annotations
@@ -188,6 +193,31 @@ class RunResult:
     def forecast_series(self) -> Optional[xr.Dataset]:
         return _open_dataset(self.evaluation_dir / "forecast" / "series.nc")
 
+    # ---- bias-corrected forecasts (absent unless forecast_bc/ was written) --
+    @property
+    def has_bias_correction(self) -> bool:
+        """True when leave-one-out day-of-year corrected scores were written."""
+        return (self.evaluation_dir / "forecast_bc" / "scores_by_issue.csv").is_file()
+
+    @cached_property
+    def forecast_bc_scores(self) -> Optional[pd.DataFrame]:
+        return _read_csv(
+            self.evaluation_dir / "forecast_bc" / "scores_by_issue.csv",
+            parse_dates=["init_time"],
+        )
+
+    @cached_property
+    def forecast_bc_summary(self) -> dict[str, Any]:
+        return _read_json(self.evaluation_dir / "forecast_bc" / "summary.json")
+
+    @cached_property
+    def forecast_bc_metrics(self) -> Optional[xr.Dataset]:
+        return _open_dataset(self.evaluation_dir / "forecast_bc" / "metrics.nc")
+
+    @cached_property
+    def forecast_bc_series(self) -> Optional[xr.Dataset]:
+        return _open_dataset(self.evaluation_dir / "forecast_bc" / "series.nc")
+
     # ---- assimilation and snow -------------------------------------------
     @cached_property
     def da_updates(self) -> Optional[pd.DataFrame]:
@@ -260,6 +290,7 @@ def inventory(runs: dict[str, RunResult]) -> pd.DataFrame:
                     else 0
                 ),
                 "forecasts": int(len(forecast)) if forecast is not None else 0,
+                "bias_corrected": run.has_bias_correction,
                 "git_commit": (run.record.get("git_commit") or "")[:8] or None,
                 "evaluated": str(run.record.get("timestamp_utc", ""))[:19] or None,
             }
@@ -699,12 +730,58 @@ def seasonal_error_profile(
 # ---- forecast -----------------------------------------------------------
 
 
+class _CorrectedForecast:
+    """A forecast run whose forecast attributes read ``evaluation/forecast_bc``."""
+
+    def __init__(self, run: RunResult) -> None:
+        self.source = run
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.source, name)
+
+    @property
+    def forecast_scores(self) -> Optional[pd.DataFrame]:
+        return self.source.forecast_bc_scores
+
+    @property
+    def forecast_summary(self) -> dict[str, Any]:
+        return self.source.forecast_bc_summary
+
+    @property
+    def forecast_metrics(self) -> Optional[xr.Dataset]:
+        return self.source.forecast_bc_metrics
+
+    @property
+    def forecast_series(self) -> Optional[xr.Dataset]:
+        return self.source.forecast_bc_series
+
+    @property
+    def forecast_pit(self) -> dict[str, list[float]]:
+        return self.source.forecast_bc_summary.get("pit_histogram_by_issue_month", {})
+
+
 def forecast_runs(runs: dict[str, RunResult]) -> dict[str, RunResult]:
     """Forecast runs by method, in ``METHODS`` order, that have scores."""
     by_method = {
         run.method: run
         for run in runs.values()
         if run.is_forecast and run.forecast_scores is not None
+    }
+    return {method: by_method[method] for method in METHODS if method in by_method}
+
+
+def bias_corrected_forecast_runs(runs: dict[str, RunResult]) -> dict[str, RunResult]:
+    """Forecast runs that have ``forecast_bc/``, read as their corrected scores.
+
+    Methods without a corrected score file are omitted. The returned objects
+    behave as forecast runs: ``forecast_scores``, ``forecast_summary``,
+    ``forecast_metrics``, ``forecast_series`` and ``forecast_pit`` are the
+    corrected products.
+    """
+    by_method = {
+        run.method: _CorrectedForecast(run)
+        for run in runs.values()
+        if run.is_forecast and run.has_bias_correction
     }
     return {method: by_method[method] for method in METHODS if method in by_method}
 
@@ -792,6 +869,55 @@ def lead_skill_against_reference(
     return pd.DataFrame(rows)
 
 
+def bias_correction_effect(
+    runs: dict[str, RunResult],
+    metrics: Sequence[str],
+    *,
+    group: str = "init_month",
+) -> pd.DataFrame:
+    """Paired improvement of bias-corrected scores over the raw scores.
+
+    One row per method, issue month and metric. Positive ``mean_improvement``
+    means the correction is better (closer to the target, or higher where
+    higher is better). Methods without ``forecast_bc`` are omitted. Issues
+    present on only one of the two score files are dropped.
+    """
+    corrected_runs = bias_corrected_forecast_runs(runs)
+    if not corrected_runs:
+        return pd.DataFrame()
+    raw = forecast_scores({method: view.source for method, view in corrected_runs.items()})
+    corrected = forecast_scores(corrected_runs)
+    rows = []
+    for method in corrected_runs:
+        raw_method = raw[raw["method"] == method].set_index("init_time").sort_index()
+        corrected_method = corrected[corrected["method"] == method].set_index("init_time").sort_index()
+        common = raw_method.index.intersection(corrected_method.index)
+        raw_method = raw_method.loc[common]
+        corrected_method = corrected_method.loc[common]
+        months = [None] if group not in raw_method.columns else sorted(raw_method[group].unique())
+        for month in months:
+            if month is None:
+                raw_part, corrected_part = raw_method, corrected_method
+            else:
+                raw_part = raw_method[raw_method[group] == month]
+                corrected_part = corrected_method.loc[raw_part.index]
+            for metric in metrics:
+                if metric not in raw_part.columns or metric not in corrected_part.columns:
+                    continue
+                result = paired_comparison(
+                    corrected_part[metric],
+                    raw_part[metric],
+                    metric,
+                    method=method,
+                    reference="raw",
+                )
+                row = result.__dict__ | {"significant": result.significant}
+                if month is not None:
+                    row = {group: month} | row
+                rows.append(row)
+    return pd.DataFrame(rows)
+
+
 # ---- summary text -------------------------------------------------------
 
 
@@ -811,6 +937,9 @@ def key_findings(
         "volume_crps": "volume CRPS",
         "crps_mean": "mean CRPS",
         "peak_crps": "peak CRPS",
+        "volume_crpss": "volume CRPSS",
+        "crpss_mean": "mean CRPSS",
+        "peak_crpss": "peak CRPSS",
     }
 
     def describe(row: Any, where: str) -> str:

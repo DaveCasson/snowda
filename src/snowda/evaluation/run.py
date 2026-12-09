@@ -65,6 +65,7 @@ from snowda.evaluation.swe import swe_series
 from snowda.evaluation.weights import filter_weight_timeline
 from snowda.io.da_traces import _historic_mizuroute_files
 from snowda.io.esp_streamflow import discover_esp_mizuroute_outputs
+from snowda.io.streamflow import _canonical_streamflow_unit
 from snowda.utils.logging import get_logger
 
 log = get_logger(__name__)
@@ -233,11 +234,15 @@ def _evaluate_forecast_bc(
     frame, observed, units, _ = pair_historic(
         load_historic_flow(reference, evaluation), load_observations(evaluation), evaluation
     )
+    units = _canonical_streamflow_unit(units) or units
     forecast_units = {str(f.fcst.attrs.get("units", units)) for f in raw.forecasts}
-    if forecast_units - {units}:
+    canonical_forecast = {_canonical_streamflow_unit(unit) or unit for unit in forecast_units}
+    if canonical_forecast - {units}:
         raise ValueError(
             f"Reference flow is in {units} but forecasts are in {sorted(forecast_units)}."
         )
+    for forecast in raw.forecasts:
+        forecast.fcst.attrs["units"] = units
     issues = pd.DatetimeIndex([f.init_time for f in raw.forecasts])
     years = sorted({int(y) for y in water_year_of(issues, evaluation.water_year_start_month)})
     factors = fit_bias_factors(frame, observed, evaluation, years)

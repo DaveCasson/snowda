@@ -11,6 +11,7 @@ import xarray as xr
 
 from snowda.adapters.scores import compute_deterministic_metrics
 from snowda.config.pysummada import StreamflowEvaluationConfig
+from snowda.io.esp_streamflow import pair_ensemble_streamflow
 from snowda.io.streamflow import (
     load_paired_streamflow,
     pair_streamflow,
@@ -244,6 +245,23 @@ def test_equivalent_streamflow_unit_aliases():
     paired_sim, paired_obs = pair_streamflow(sim, obs, resample=None)
     assert paired_sim.attrs["units"] == "m3 s-1"
     assert paired_obs.attrs["units"] == "m3 s-1"
+
+
+def test_ensemble_pairing_canonicalizes_m3_per_s():
+    time = pd.date_range("2000-01-01", periods=3, freq="D")
+    fcst = xr.DataArray(
+        np.ones((2, 3)),
+        dims=("member", "time"),
+        coords={"member": ["a", "b"], "time": time},
+        name="fcst",
+        attrs={"units": "m3/s"},
+    )
+    obs = _series([1.0, 2.0, 3.0])
+    paired_fcst, paired_obs = pair_ensemble_streamflow(fcst, obs, resample=None)
+    assert paired_fcst.attrs["units"] == "m3 s-1"
+    assert paired_obs.attrs["units"] == "m3 s-1"
+    np.testing.assert_allclose(paired_fcst.values, 1.0)
+    np.testing.assert_allclose(paired_obs.values, [1.0, 2.0, 3.0])
 
 
 def test_run_evaluation_writes_outputs(tmp_path: Path):
