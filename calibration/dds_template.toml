@@ -1,21 +1,26 @@
-# SUMMA develop calibration config: Ross River (lumped), DDS, coupled mizuRoute.
+# SUMMA develop calibration config shared by all cases (Ross and Chena,
+# lumped and distributed): DDS, coupled mizuRoute.
 #
 # Derived from summa_config_template.toml (parameter block unchanged).
-# Run with calibration/ross_lumped/run_calibration_anvil.sh, which renders this
-# file into the run folder before launching summa_sundials_mizuroute_opt.exe:
-#   @RUN_DIR@  -> per-job scratch folder (writable state, trial output)
-#   n_samples  -> lowered for a smoke run
+# Every case uses this file unchanged apart from the values that name its own
+# inputs. calibration/run_calibration_anvil.sh renders it into the run folder
+# before launching summa_sundials_mizuroute_opt.exe:
+#   @CASE@          -> ross_lumped, ross_distributed, chena_lumped, chena_distributed
+#   @FORCING_PATH@  -> that case's GPEP ensemble-mean forcing folder
+#   @OBS_FILE@      -> that basin's observation file in data/
+#   @RUN_DIR@       -> per-job scratch folder (writable state, trial output)
+#   n_samples       -> lowered for a smoke run
 # {home} is supplied by --home and must be the snowda repo root on Anvil
 # (/home/x-dcasson/GitRepos/snowda). Model and observation files are read from
 # the repo; forcing from the Anvil project space; everything written goes to scratch.
 
 [simulation]
 
-case_name = "ross_lumped"
-basin_dir = "models/ross_lumped"
+case_name = "@CASE@"
+basin_dir = "models/{case_name}"
 
 # The driver first spins up for the year before start_time with the baseline
-# parameters (2007-10-01 to 2008-10-01), so forcing must cover that year.
+# parameters, so forcing must cover that year.
 start_time = "2023-10-01 00:00"
 end_time   = "2024-10-02 00:00"
 time_zone  = "utcTime"
@@ -32,11 +37,11 @@ settings_path = "{home}/"
 state_path   = "@RUN_DIR@/state/"
 output_path  = "@RUN_DIR@/work/"
 
-# GPEP ensemble-mean forcing (same as fileManagerANVILEnsMean.txt).
-forcing_path = "/anvil/projects/x-ees240082/users/dcasson/gpep/yrb/prod_complete/prod_complete/ross_summa/"
+# GPEP ensemble-mean forcing (same as the case's fileManagerANVILEnsMean.txt).
+forcing_path = "@FORCING_PATH@"
 
 # Resolved relative to state_path; the run script copies
-# models/ross_lumped/states/coldState.nc there.
+# models/<case>/states/coldState.nc there.
 init_condition = "coldState.nc"
 
 # Resolved relative to settings_path (the repo root).
@@ -44,7 +49,7 @@ attributes   = "{basin_dir}/SUMMA/attributes.nc"
 forcing_list = "{basin_dir}/SUMMA/forcingFileListEnsMean.txt"
 # Baseline for spin-up, sample 0 and the heightCanopyTop multiplier: ids plus
 # heightCanopyTop = 20 m only (see calibration/scripts/make_calib_trial_params.py).
-trial_params = "calibration/ross_lumped/trialParams_calib.nc"
+trial_params = "calibration/{case_name}/trialParams_calib.nc"
 
 decisions        = "{basin_dir}/SUMMA/modelDecisions.txt"
 output_control   = "{basin_dir}/SUMMA/outputControl.txt"
@@ -72,7 +77,9 @@ write_Qreach = true
 
 [hydrofabric]
 
-# 1 HRU draining to 1 segment (segId 1) through hruToSegId, so no [remapping].
+# Each SUMMA GRU drains to one segment through hruToSegId (topology hruId ==
+# SUMMA gruId in all four cases), so no [remapping]. Each network has a single
+# outlet, at the gauge, which the "domain" streamflow targets below score.
 hfabric_path = "{home}/{basin_dir}/mizuRoute/"
 hfabric_file = "topology.nc"
 
@@ -91,10 +98,10 @@ varname_length = "length"
 
 [observations]
 
-# WSC 09BA001 daily means, period-ending (day D stamped D+1 00:00);
-# made with calibration/scripts/make_obs_nc.py.
+# Daily means (Ross: WSC 09BA001; Chena: USGS 15493000), period-ending
+# (day D stamped D+1 00:00); made with calibration/scripts/make_obs_nc.py.
 obs_path = "{home}/data/"
-obs_file = "ross_daily_flow_observations.nc"
+obs_file = "@OBS_FILE@"
 
 vname_obsflow = "q_obs"
 
@@ -105,8 +112,9 @@ algorithm = "dds"
 
 n_samples = 5000
 
-# Half-open window start_date <= t < end_date on period-ending stamps:
-# 2011-01-02 .. 2016-01-01 scores the days 2011-01-01 to 2015-12-31.
+# Half-open window start_date <= t < end_date on period-ending stamps, so
+# start_date = D+1 begins scoring with day D, and the day before end_date is
+# the last day scored.
 start_date = "2020-01-02"
 end_date   = "2024-08-01"
 
@@ -118,7 +126,7 @@ name          = "streamflow_kge"
 variable      = "streamflow"
 spatial_unit  = "domain"
 obs_path      = "{home}/data/"
-obs_file      = "ross_daily_flow_observations.nc"
+obs_file      = "@OBS_FILE@"
 vname_obs     = "q_obs"
 metric        = "kge"
 obs_transform = "none"
@@ -130,7 +138,7 @@ name          = "streamflow_nse_log"
 variable      = "streamflow"
 spatial_unit  = "domain"
 obs_path      = "{home}/data/"
-obs_file      = "ross_daily_flow_observations.nc"
+obs_file      = "@OBS_FILE@"
 vname_obs     = "q_obs"
 metric        = "nse"
 obs_transform = "log"
@@ -142,7 +150,7 @@ name          = "streamflow_nse_boxcox_025"
 variable      = "streamflow"
 spatial_unit  = "domain"
 obs_path      = "{home}/data/"
-obs_file      = "ross_daily_flow_observations.nc"
+obs_file      = "@OBS_FILE@"
 vname_obs     = "q_obs"
 metric        = "nse"
 obs_transform = "boxcox"

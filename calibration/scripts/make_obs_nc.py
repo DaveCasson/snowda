@@ -8,7 +8,8 @@ with NaN for missing days so that no interval spans more than one day.
 
 Usage:
     python calibration/scripts/make_obs_nc.py data/ross_daily_discharge.csv \
-        data/ross_daily_flow_observations.nc --start 2005-01-01 --end 2024-12-31
+        data/ross_daily_flow_observations.nc
+    (--start/--end optionally trim the record; by default the whole CSV is kept.)
 """
 
 import argparse

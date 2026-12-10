@@ -1,63 +1,78 @@
 # Calibration
 
 Parameter calibration with SUMMA `develop`'s own calibration driver
-(`summa_sundials_mizuroute_opt.exe`, DDS), run outside the snowda Python package.
-SUMMA reads a single TOML per case; see the SUMMA docs under
-`docs/calibration/` in the SUMMA repository for the full schema.
+(`summa_sundials_mizuroute_opt.exe`, DDS, coupled mizuRoute), run outside the
+snowda Python package. See `docs/calibration/` in the SUMMA repository for the
+TOML schema.
 
-Layout:
+Four cases share one set of calibration settings: `ross_lumped`,
+`ross_distributed`, `chena_lumped`, `chena_distributed`.
 
 | Path | Purpose |
 |---|---|
-| `scripts/make_obs_nc.py` | WSC daily CSV -> period-ending observation NetCDF read by SUMMA |
-| `scripts/make_calib_trial_params.py` | Baseline `trialParams` for calibration (ids plus chosen fixed values) |
-| `ross_lumped/` | Ross River (09BA001), lumped: config, baseline parameters, Anvil run script |
+| `dds_template.toml` | The one calibration config: periods, routing, targets, parameters and constraints |
+| `run_calibration_anvil.sh` | Renders the template for one case and submits the job on Anvil |
+| `<case>/trialParams_calib.nc` | Calibration baseline for that case: ids plus `heightCanopyTop = 20 m` |
+| `scripts/make_obs_nc.py` | Daily discharge CSV -> period-ending observation NetCDF read by SUMMA |
+| `scripts/make_calib_trial_params.py` | Writes `<case>/trialParams_calib.nc` |
 
-What is in git: the calibration configs, baseline parameter files and the
-observation NetCDF (`data/*_daily_flow_observations.nc`). The model files are
-read in place from `models/<case>/`. Forcing stays in the Anvil project space,
-and everything a run writes goes to scratch.
+What differs between cases is only where each case's inputs are: the model
+folder `models/<case>/`, its forcing folder, and its basin's observation file.
+The run script fills these in (`@CASE@`, `@FORCING_PATH@`, `@OBS_FILE@`) and
+fails if any placeholder is left. Every case runs with the same number of MPI
+ranks, because the worker count changes the asynchronous DDS proposals.
 
-## Ross (lumped)
+What is in git: the template, the baseline parameter files and the observation
+files (`data/ross_daily_flow_observations.nc`, `data/chena_daily_flow_observations.nc`).
+Model files are read in place from `models/<case>/`. Forcing stays in the Anvil
+project space, and everything a run writes goes to scratch.
 
-1. Observations (already in git; rerun after updating `data/ross_daily_discharge.csv`):
+## Running on Anvil
 
-   ```bash
-   python calibration/scripts/make_obs_nc.py data/ross_daily_discharge.csv \
-       data/ross_daily_flow_observations.nc --start 2005-01-01 --end 2024-12-31
-   ```
+After `git pull`:
 
-2. Baseline parameters (already in git):
+```bash
+calibration/run_calibration_anvil.sh ross_lumped smoke
+```
 
-   ```bash
-   python calibration/scripts/make_calib_trial_params.py models/ross_lumped/SUMMA/trialParams.nc \
-       calibration/ross_lumped/trialParams_calib.nc --set heightCanopyTop=20.0
-   ```
+```bash
+for c in ross_lumped ross_distributed chena_lumped chena_distributed; do calibration/run_calibration_anvil.sh $c full; done
+```
 
-3. On Anvil, after `git pull`:
+`smoke` runs 48 trials on 8 ranks for up to 2 h; `full` runs `n_samples` from the
+template on 32 ranks (2 days for lumped, 4 days for distributed cases).
+Each job writes to `/anvil/scratch/x-dcasson/snowda/calibration/<case>/<mode>_<jobid>/`:
+`config.toml` (rendered), `provenance.txt`, `calibration.log`, `state/`, `work/`
+(`<case>_run0001_calibration.nc`, `..._sample<N>_trialParams.nc`) and `results/`
+(persistent copies). Slurm logs go to `calibration/logs/` (not in git).
 
-   ```bash
-   calibration/ross_lumped/run_calibration_anvil.sh smoke
-   calibration/ross_lumped/run_calibration_anvil.sh full
-   ```
+## Rebuilding the inputs
 
-   Each job writes to `/anvil/scratch/x-dcasson/snowda/calibration/ross_lumped/<mode>_<jobid>/`:
-   `config.toml` (rendered), `provenance.txt`, `calibration.log`, `state/`, `work/`
-   (`ross_lumped_run0001_calibration.nc`, `..._sample<N>_trialParams.nc`) and
-   `results/` (persistent copies).
+```bash
+python calibration/scripts/make_obs_nc.py data/ross_daily_discharge.csv data/ross_daily_flow_observations.nc
+```
 
-Settings to know (`ross_lumped/ross_lumped_dds.toml`):
+```bash
+python calibration/scripts/make_obs_nc.py data/chena_daily_discharge.csv data/chena_daily_flow_observations.nc
+```
 
-- Simulation 2008-10-01 to 2016-01-02 after an automatic one-year spin-up from 2007-10-01
-  with the baseline parameters; KGE scored on 2011-01-01 to 2015-12-31. 2016-2024 is
-  left for evaluation.
-- Forcing: GPEP ensemble mean (`forcingFileListEnsMean.txt`), as in `fileManagerANVILEnsMean.txt`.
-- Routing: coupled mizuRoute, kinematic wave (`methods = "3"`). snowda's own
-  mizuRoute runs may use a different method; recheck KGE there after calibration.
-- The baseline `trialParams_calib.nc` holds only ids and `heightCanopyTop = 20 m`, so
-  the spin-up, sample 0 and the canopy-height multiplier do not depend on the earlier
-  calibrated set in `models/ross_lumped/SUMMA/trialParams.nc`.
+```bash
+for c in ross_lumped ross_distributed chena_lumped chena_distributed; do python calibration/scripts/make_calib_trial_params.py models/$c/SUMMA/trialParams.nc calibration/$c/trialParams_calib.nc --set heightCanopyTop=20.0; done
+```
 
-Using the result: `..._sample<N>_trialParams.nc` holds the best set in physical
-units. Copy it over `models/ross_lumped/SUMMA/trialParams.nc` (keep the old file in
+## Settings to know
+
+- The driver spins up for the year before `start_time` with the baseline
+  parameters, so forcing must cover that year.
+- Routing is kinematic wave (`methods = "3"`); coupled mizuRoute has no IRF.
+  snowda's own mizuRoute runs use IRF (`route_opt 1`), so recheck KGE there after calibration.
+- Each network has one outlet, which the `domain` streamflow targets score.
+  SUMMA GRU ids match the topology `hruId` in every case, so there is no remapping.
+- The baseline `trialParams_calib.nc` drops the earlier calibrated values in
+  `models/<case>/SUMMA/trialParams.nc`, so spin-up, sample 0 and the canopy-height
+  multiplier start from the same place in every case. Parameters calibrated as
+  physical values are applied uniformly to every HRU.
+
+Using a result: `..._sample<N>_trialParams.nc` holds the best set in physical
+units. Copy it over `models/<case>/SUMMA/trialParams.nc` (the old file stays in
 git history) and rerun the normal snowda workflows.
