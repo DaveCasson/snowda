@@ -1,0 +1,195 @@
+# SUMMA develop calibration config: Ross River (lumped), DDS, coupled mizuRoute.
+#
+# Derived from summa_config_template.toml (parameter block unchanged).
+# Run with calibration/ross_lumped/run_calibration_anvil.sh, which renders this
+# file into the run folder before launching summa_sundials_mizuroute_opt.exe:
+#   @RUN_DIR@  -> per-job scratch folder (writable state, trial output)
+#   n_samples  -> lowered for a smoke run
+# {home} is supplied by --home and must be the snowda repo root on Anvil
+# (/home/x-dcasson/GitRepos/snowda). Model and observation files are read from
+# the repo; forcing from the Anvil project space; everything written goes to scratch.
+
+[simulation]
+
+case_name = "ross_lumped"
+basin_dir = "models/ross_lumped"
+
+# The driver first spins up for the year before start_time with the baseline
+# parameters (2007-10-01 to 2008-10-01), so forcing must cover that year.
+start_time = "2023-10-01 00:00"
+end_time   = "2024-10-02 00:00"
+time_zone  = "utcTime"
+
+use_mizuroute    = true
+write_timeseries = false
+
+
+[summa_files]
+
+settings_path = "{home}/"
+
+# Written by the run: private to each job, on scratch.
+state_path   = "@RUN_DIR@/state/"
+output_path  = "@RUN_DIR@/work/"
+
+# GPEP ensemble-mean forcing (same as fileManagerANVILEnsMean.txt).
+forcing_path = "/anvil/projects/x-ees240082/users/dcasson/gpep/yrb/prod_complete/prod_complete/ross_summa/"
+
+# Resolved relative to state_path; the run script copies
+# models/ross_lumped/states/coldState.nc there.
+init_condition = "coldState.nc"
+
+# Resolved relative to settings_path (the repo root).
+attributes   = "{basin_dir}/SUMMA/attributes.nc"
+forcing_list = "{basin_dir}/SUMMA/forcingFileListEnsMean.txt"
+# Baseline for spin-up, sample 0 and the heightCanopyTop multiplier: ids plus
+# heightCanopyTop = 20 m only (see calibration/scripts/make_calib_trial_params.py).
+trial_params = "calibration/ross_lumped/trialParams_calib.nc"
+
+decisions        = "{basin_dir}/SUMMA/modelDecisions.txt"
+output_control   = "{basin_dir}/SUMMA/outputControl.txt"
+local_parameters = "{basin_dir}/SUMMA/localParamInfo.txt"
+basin_parameters = "{basin_dir}/SUMMA/basinParamInfo.txt"
+vegetation_table = "{basin_dir}/SUMMA/TBL_VEGPARM.TBL"
+soil_table       = "{basin_dir}/SUMMA/TBL_SOILPARM.TBL"
+general_table    = "{basin_dir}/SUMMA/TBL_GENPARM.TBL"
+noahmp_table     = "{basin_dir}/SUMMA/TBL_MPTABLE.TBL"
+
+
+[mizuRoute]
+
+namelist_path = "{home}/{basin_dir}/mizuRoute/"
+namelist_file = "param.nml.default"
+
+# Kinematic wave. Coupled mizuRoute supports 3 (KW), 4 (MC) and 5 (DW), not IRF.
+methods = "3"
+
+dt = 3600
+
+write_qbasin = true
+write_Qreach = true
+
+
+[hydrofabric]
+
+# 1 HRU draining to 1 segment (segId 1) through hruToSegId, so no [remapping].
+hfabric_path = "{home}/{basin_dir}/mizuRoute/"
+hfabric_file = "topology.nc"
+
+dname_seg = "seg"
+dname_hru = "hru"
+
+varname_HRUid     = "hruId"
+varname_segId     = "segId"
+varname_hruSegId  = "hruToSegId"
+varname_downSegId = "downSegId"
+
+varname_area   = "area"
+varname_slope  = "slope"
+varname_length = "length"
+
+
+[observations]
+
+# WSC 09BA001 daily means, period-ending (day D stamped D+1 00:00);
+# made with calibration/scripts/make_obs_nc.py.
+obs_path = "{home}/data/"
+obs_file = "ross_daily_flow_observations.nc"
+
+vname_obsflow = "q_obs"
+
+
+[calibration]
+
+algorithm = "dds"
+
+n_samples = 5000
+
+# Half-open window start_date <= t < end_date on period-ending stamps:
+# 2011-01-02 .. 2016-01-01 scores the days 2011-01-01 to 2015-12-31.
+start_date = "2020-01-02"
+end_date   = "2024-08-01"
+
+write_aligned = true
+
+# Optimization target: ordinary streamflow KGE.
+[[calibration.target]]
+name          = "streamflow_kge"
+variable      = "streamflow"
+spatial_unit  = "domain"
+obs_path      = "{home}/data/"
+obs_file      = "ross_daily_flow_observations.nc"
+vname_obs     = "q_obs"
+metric        = "kge"
+obs_transform = "none"
+weight        = 1.0
+
+# Diagnostic target: NSE of log-transformed flow, excluded from DDS selection.
+[[calibration.target]]
+name          = "streamflow_nse_log"
+variable      = "streamflow"
+spatial_unit  = "domain"
+obs_path      = "{home}/data/"
+obs_file      = "ross_daily_flow_observations.nc"
+vname_obs     = "q_obs"
+metric        = "nse"
+obs_transform = "log"
+weight        = 0.0
+
+# Diagnostic only: NSE on Box-Cox-transformed streamflow, lambda = 0.25.
+[[calibration.target]]
+name          = "streamflow_nse_boxcox_025"
+variable      = "streamflow"
+spatial_unit  = "domain"
+obs_path      = "{home}/data/"
+obs_file      = "ross_daily_flow_observations.nc"
+vname_obs     = "q_obs"
+metric        = "nse"
+obs_transform = "boxcox"
+boxcox_lambda = 0.25
+weight        = 0.0
+
+[calibration.parameters]
+
+frozenPrecipMultip  = { lower = 0.5000,     upper = 2.5000 }
+tempCritRain        = { lower = 270.1600,   upper = 276.1600 }
+Fcapil              = { lower = 0.0100,     upper = 0.1100 }
+summerLAI           = { lower = 0.2000,     upper = 10.0000 }
+windReductionParam  = { lower = 0.0500,     upper = 1.0000 }
+albedoDecayRate     = { lower = 1.0e5,      upper = 5.0e6,   transformation = "log" }
+qSurfScale          = { lower = 1.0000,     upper = 20.0000 }
+k_soil              = { lower = 1.0e-07,    upper = 1.0e-04, transformation = "log" }
+theta_res           = { lower = 0.0010,     upper = 0.1000 }
+theta_sat           = { lower = 0.2000,     upper = 0.7000 }
+critSoilWilting     = { lower = 0.0010,     upper = 0.5000 }
+critSoilTranspire   = { lower = 0.0010,     upper = 0.5000 }
+vGn_n               = { lower = 1.3000,     upper = 4.0000 }
+aquiferBaseflowRate = { lower = 1.0e-07,    upper = 1.0e-05, transformation = "log" }
+aquiferBaseflowExp  = { lower = 1.0000,     upper = 4.0 }
+routingGammaScale   = { lower = 360.0000,   upper = 86400.0000 }
+routingGammaShape   = { lower = 1.0000,     upper = 5.0000 }
+
+[calibration.spatial_multipliers]
+heightCanopyTop     = { lower = 0.5000,     upper = 1.5000 }
+
+[calibration.parameter_ratios]
+
+heightCanopyBottom = { lower = 0.02, upper = 0.1 }
+
+[[parameter_dependencies.parameter_ratio]]
+reference = "heightCanopyTop"
+dependent = "heightCanopyBottom"
+
+# Soil-moisture dependencies
+
+[[parameter_dependencies.ordered]]
+parameters = ["theta_res", "critSoilWilting", "theta_sat"]
+gap_fraction = 0.001
+
+[[parameter_dependencies.ordered]]
+parameters = ["critSoilWilting", "critSoilTranspire", "theta_sat"]
+gap_fraction = 0.025
+
+[[parameter_dependencies.ordered]]
+parameters = ["theta_res", "fieldCapacity", "theta_sat"]
+gap_fraction = 0.025
