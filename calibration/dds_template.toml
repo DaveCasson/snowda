@@ -53,8 +53,11 @@ trial_params = "calibration/{case_name}/trialParams_calib.nc"
 
 decisions        = "{basin_dir}/SUMMA/modelDecisions.txt"
 output_control   = "{basin_dir}/SUMMA/outputControl.txt"
-local_parameters = "{basin_dir}/SUMMA/localParamInfo.txt"
-basin_parameters = "{basin_dir}/SUMMA/basinParamInfo.txt"
+# Parameter defaults shared by every case (copies of the ross_lumped,
+# chena_lumped and chena_distributed files, which are identical);
+# models/ross_distributed has its own, which calibration does not use.
+local_parameters = "calibration/common/localParamInfo.txt"
+basin_parameters = "calibration/common/basinParamInfo.txt"
 vegetation_table = "{basin_dir}/SUMMA/TBL_VEGPARM.TBL"
 soil_table       = "{basin_dir}/SUMMA/TBL_SOILPARM.TBL"
 general_table    = "{basin_dir}/SUMMA/TBL_GENPARM.TBL"

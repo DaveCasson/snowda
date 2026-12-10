@@ -13,6 +13,7 @@ Four cases share one set of calibration settings: `ross_lumped`,
 | `dds_template.toml` | The one calibration config: periods, routing, targets, parameters and constraints |
 | `run_calibration_anvil.sh` | Renders the template for one case and submits the job on Anvil |
 | `<case>/trialParams_calib.nc` | Calibration baseline for that case: ids plus `heightCanopyTop = 20 m` |
+| `common/localParamInfo.txt`, `common/basinParamInfo.txt` | Parameter defaults used by every case (copied from `models/ross_lumped`; `models/ross_distributed` has its own, not used here) |
 | `scripts/make_obs_nc.py` | Daily discharge CSV -> period-ending observation NetCDF read by SUMMA |
 | `scripts/make_calib_trial_params.py` | Writes `<case>/trialParams_calib.nc` |
 
