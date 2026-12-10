@@ -173,12 +173,13 @@ assimilation:
     - "2024-04-01 00:00"
     - "2024-05-01 00:00"
   obs_window_days: 7
-  swe_nc: /Users/dcasson/GitHub/snowda/data/obs_qm/ross_yukon_swe_model_equivalent.nc
+  swe_nc: /Users/dcasson/GitHub/snowda/data/obs_qm/ross_lumped_swe_model_equivalent.nc
   swe_var: swe_model_equivalent
   summa_swe_var: scalarSWE
   hru_stations:
+    # Ross lumped SUMMA hruId is 1.
     - hru_id: 1
-      station_id: "09BA-SC02"
+      station_id: "09BA-SC02"   # Twin Creeks snow course (composite)
   swe_relative_uncertainty: 0.15
   swe_sigma_floor: 37
 

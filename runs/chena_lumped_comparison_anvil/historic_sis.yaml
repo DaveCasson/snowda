@@ -172,34 +172,16 @@ assimilation:
     - "2024-04-01 00:00"
     - "2024-05-01 00:00"
   obs_window_days: 7
-  swe_nc: /home/x-dcasson/GitRepos/snowda/data/obs_qm/chena_swe_model_equivalent.nc
+  swe_nc: /home/x-dcasson/GitRepos/snowda/data/obs_qm/chena_lumped_swe_model_equivalent.nc
   swe_var: swe_model_equivalent
   summa_swe_var: scalarSWE
   hru_stations:
-    # All ten stations (five sites) are inside the basin and pair with the one
-    # lumped HRU. Each is quantile mapped to the lumped SWE climatology
-    # (explore_swe_quantile_mapping_distributed.ipynb, BASIN = "chena_lumped"),
-    # and the filter compares their mean with lumped SWE.
-    - hru_id: 1
-      station_id: "949:AK:SNTL"   # Monument Creek SNOTEL
-    - hru_id: 1
-      station_id: "45Q02:AK:SNOW"   # Monument Creek snow course
-    - hru_id: 1
-      station_id: "952:AK:SNTL"   # Upper Chena SNOTEL
-    - hru_id: 1
-      station_id: "44Q01:AK:SNOW"   # Upper Chena snow course
-    - hru_id: 1
-      station_id: "948:AK:SNTL"   # Mt. Ryan SNOTEL
+    # Two snow courses, both paired with the one lumped HRU; the filter
+    # compares their mean with lumped SWE.
     - hru_id: 1
       station_id: "46Q01:AK:SNOW"   # Mt. Ryan snow course
     - hru_id: 1
-      station_id: "950:AK:SNTL"   # Munson Ridge SNOTEL
-    - hru_id: 1
       station_id: "46P01:AK:SNOW"   # Munson Ridge snow course
-    - hru_id: 1
-      station_id: "951:AK:SNTL"   # Teuchet Creek SNOTEL
-    - hru_id: 1
-      station_id: "45P03:AK:SNOW"   # Teuchet Creek snow course
   # Chena lumped: error of the station mean (scripts/swe_error_budget.py --at-dates;
   # docs/PARTICLE_FILTER.md section 4). Bounds 11 to 27.5 kg m-2.
   swe_relative_uncertainty: 0.10

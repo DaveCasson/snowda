@@ -34,7 +34,7 @@ snow_density: 300.0
 
 # Raw station SWE (swe_obs) from data/yukon_snow_data.csv. swe_model_equivalent
 # in the same file is quantile-mapped to SUMMA's climatology, so it is not used.
-assimilation_nc: /Users/dcasson/GitHub/snowda/data/obs_qm/ross_yukon_swe_model_equivalent.nc
+assimilation_nc: /Users/dcasson/GitHub/snowda/data/obs_qm/ross_lumped_swe_model_equivalent.nc
 assimilation_var: swe
 obs_var_name: swe_obs
 modeled_var: swe
@@ -44,8 +44,9 @@ state_var_name: var_swe
 # Ross lumped hruId is 1. Stations not listed are ignored; stations sharing an
 # HRU are averaged on each date.
 hru_stations:
+  # Ross lumped SUMMA hruId is 1.
   - hru_id: 1
-    station_id: "09BA-SC02"
+    station_id: "09BA-SC02"   # Twin Creeks snow course (composite)
 # One standard deviation is this fraction of |observed SWE|.
 swe_relative_uncertainty: 0.15
 # Absolute floor, kg m-2. sigma_o = 35 from the spread across stations within a

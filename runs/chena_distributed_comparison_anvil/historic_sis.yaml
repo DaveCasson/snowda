@@ -176,31 +176,12 @@ assimilation:
   swe_var: swe_model_equivalent
   summa_swe_var: scalarSWE
   hru_stations:
-    # Five sites, six HRUs. Each station is paired with the HRU that contains it
-    # (explore_swe_quantile_mapping_distributed.ipynb). A SNOTEL and the snow
-    # course beside it share an HRU and are averaged. Leave-one-site-out weights
-    # are replayed from this run (snowda.evaluation.replay); do not edit this
-    # list per site.
-    - hru_id: 1302
-      station_id: "949:AK:SNTL"   # Monument Creek SNOTEL
-    - hru_id: 1302
-      station_id: "45Q02:AK:SNOW"   # Monument Creek snow course
-    - hru_id: 1402
-      station_id: "952:AK:SNTL"   # Upper Chena SNOTEL
-    - hru_id: 1404
-      station_id: "44Q01:AK:SNOW"   # Upper Chena snow course
-    - hru_id: 2004
-      station_id: "948:AK:SNTL"   # Mt. Ryan SNOTEL
+    # Two snow courses, each paired with the HRU that contains it
+    # (explore_swe_quantile_mapping_distributed.ipynb).
     - hru_id: 2004
       station_id: "46Q01:AK:SNOW"   # Mt. Ryan snow course
     - hru_id: 2303
-      station_id: "950:AK:SNTL"   # Munson Ridge SNOTEL
-    - hru_id: 2303
       station_id: "46P01:AK:SNOW"   # Munson Ridge snow course
-    - hru_id: 4202
-      station_id: "951:AK:SNTL"   # Teuchet Creek SNOTEL
-    - hru_id: 4202
-      station_id: "45P03:AK:SNOW"   # Teuchet Creek snow course
   # Chena, from collocated SNOTEL and snow-course pairs
   # (scripts/swe_error_budget.py --at-dates; docs/PARTICLE_FILTER.md section 4).
   swe_relative_uncertainty: 0.10

@@ -2,7 +2,7 @@
 
 Runs snow5 for WY1982–WY2024 on the Ross lumped basin and scores it against the
 Yukon snow surveys at Twin Creeks (09BA-SC02) in
-`data/obs_qm/ross_yukon_swe_model_equivalent.nc`.
+`data/obs_qm/ross_lumped_swe_model_equivalent.nc`.
 
 | Config | Mode |
 |---|---|

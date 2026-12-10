@@ -52,7 +52,7 @@ assimilation:
   # timing error from 25 to 11 kg m-2 (scripts/swe_error_budget.py).
   obs_window_days: 7
   # Model-equivalent SWE from data/yukon_snow_data.csv. station_id is location_code.
-  swe_nc: /Users/dcasson/GitHub/snowda/data/obs_qm/ross_yukon_swe_model_equivalent.nc
+  swe_nc: /Users/dcasson/GitHub/snowda/data/obs_qm/ross_lumped_swe_model_equivalent.nc
   swe_var: swe_model_equivalent
   summa_swe_var: scalarSWE
   # Manual pairing. Ross lumped SUMMA hruId is 1. Stations not listed are ignored.
@@ -61,7 +61,7 @@ assimilation:
   # List the composite or the parts, not both.
   hru_stations:
     - hru_id: 1
-      station_id: "09BA-SC02"
+      station_id: "09BA-SC02"   # Twin Creeks snow course (composite)
   # One standard deviation is this fraction of |observed SWE|.
   swe_relative_uncertainty: 0.15
   # Absolute standard-deviation floor, kg m-2. sigma is never smaller than this.

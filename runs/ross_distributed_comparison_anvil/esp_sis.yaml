@@ -184,14 +184,13 @@ esp:
 assimilation:
   dates: *issue_dates
   obs_window_days: 7
-  swe_nc: /home/x-dcasson/GitRepos/snowda/data/obs_qm/ross_yukon_swe_model_equivalent.nc
+  swe_nc: /home/x-dcasson/GitRepos/snowda/data/obs_qm/ross_dist_swe_model_equivalent.nc
   swe_var: swe_model_equivalent
   summa_swe_var: scalarSWE
   hru_stations:
     # Twin Creeks (62.620 N, 131.278 W) lies in HRU 3501 (GRU 35, mean elevation 936 m).
-    # The SWE file is quantile-mapped to the lumped model's SWE.
     - hru_id: 3501
-      station_id: "09BA-SC02"
+      station_id: "09BA-SC02"   # Twin Creeks snow course (composite)
   swe_relative_uncertainty: 0.15
   swe_sigma_floor: 37
 

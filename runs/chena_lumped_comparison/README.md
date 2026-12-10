@@ -39,7 +39,7 @@ Results are copied to `outputs/chena_lumped_comparison/<case_name>/`.
 ## Before it runs
 
 - **SWE observations (historic_sis, esp_sis, esp_sir).**
-  `data/obs_qm/chena_swe_model_equivalent.nc` is written by
+  `data/obs_qm/chena_lumped_swe_model_equivalent.nc` is written by
   `notebooks/data_preprocessing/explore_swe_quantile_mapping_distributed.ipynb`
   with `BASIN = "chena_lumped"` (copy it from `outputs/obs_qm/`). Every
   station is mapped to the climatology of the lumped ensemble-mean run, and

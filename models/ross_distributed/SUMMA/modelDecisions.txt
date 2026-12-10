@@ -1,5 +1,5 @@
 ! ***********************************************************************************************************************
-! DEFINITION OF THE MODEL DECISIONS
+! DEFINITION OF THE MODEL DECISIONS (based on Farahani et al., 2025): https://egusphere.copernicus.org/preprints/2025/egusphere-2025-38/
 ! ***********************************************************************************************************************
 ! This file defines the modeling decisions used.
 ! NOTES:
@@ -8,34 +8,39 @@
 ! (3) the simulation start/end times must be within single quotes
 ! ***********************************************************************************************************************
 ! ***********************************************************************************************************************
-soilCatTbl                      ROSETTA         ! (03) soil-category dateset (STAS, STAS-RUC, ROSETTA)
-vegeParTbl                      MODIFIED_IGBP_MODIS_NOAH              ! (04) vegetation category dataset
-soilStress                      NoahType        ! (05) choice of function for the soil moisture control on stomatal resistance
-stomResist                      BallBerry       ! (06) choice of function for stomatal resistance
+soilCatTbl                      ROSETTA         ! soil-category dateset (STAS, STAS-RUC, ROSETTA)
+vegeParTbl                      MODIFIED_IGBP_MODIS_NOAH        ! vegetation category dataset
+soilStress                      NoahType        ! choice of function for the soil moisture control on stomatal resistance
+stomResist                      BallBerry       ! choice of function for stomatal resistance
 ! ***********************************************************************************************************************
-num_method                      itertive        ! (07) choice of numerical method
-fDerivMeth                      analytic        ! (08) method used to calculate flux derivatives
-LAI_method                      monTable        ! (09) method used to determine LAI and SAI
-f_Richards                      mixdform        ! (10) form of Richard's equation
-groundwatr                      bigBuckt        ! (11) choice of groundwater parameterization
-hc_profile                      constant        ! (12) choice of hydraulic conductivity profile
-bcUpprTdyn                      nrg_flux        ! (13) type of upper boundary condition for thermodynamics
-bcLowrTdyn                      zeroFlux        ! (14) type of lower boundary condition for thermodynamics
-bcUpprSoiH                      liq_flux        ! (15) type of upper boundary condition for soil hydrology
-bcLowrSoiH                      drainage        ! (16) type of lower boundary condition for soil hydrology
-veg_traits                      Raupach_BLM1994 ! (17) choice of parameterization for vegetation roughness length and displacement height
-canopyEmis                      difTrans        ! (18) choice of parameterization for canopy emissivity
-snowIncept                      lightSnow       ! (19) choice of parameterization for snow interception
-windPrfile                      logBelowCanopy  ! (20) choice of wind profile through the canopy
-astability                      louisinv        ! (21) choice of stability function
-canopySrad                      BeersLaw        ! (22) choice of canopy shortwave radiation method
-alb_method                      conDecay        ! (23) choice of albedo representation
-compaction                      anderson        ! (24) choice of compaction routine
-snowLayers                      CLM_2010        ! (25) choice of method to combine and sub-divide snow layers
-thCondSnow                      jrdn1991        ! (26) choice of thermal conductivity representation for snow
-thCondSoil                      funcSoilWet     ! (27) choice of thermal conductivity representation for soil
-spatial_gw                      localColumn     ! (28) choice of method for the spatial representation of groundwater
-subRouting                      timeDlay        ! (29) choice of method for sub-grid routing
+num_method                      itertive        ! choice of numerical method: ida: sundials
+fDerivMeth                      analytic        ! method used to calculate flux derivatives
+LAI_method                      specified       ! method used to determine LAI and SAI
+f_Richards                      mixdform        ! form of Richard's equation
+groundwatr                      bigBuckt        ! choice of groundwater parameterization
+hc_profile                      constant        ! choice of hydraulic conductivity profile
+bcUpprTdyn                      nrg_flux        ! type of upper boundary condition for thermodynamics
+bcLowrTdyn                      zeroFlux        ! type of lower boundary condition for thermodynamics
+bcUpprSoiH                      liq_flux        ! type of upper boundary condition for soil hydrology
+bcLowrSoiH                      drainage        ! type of lower boundary condition for soil hydrology
+veg_traits                      Raupach_BLM1994 ! choice of parameterization for vegetation roughness length and displacement height
+canopyEmis                      difTrans        ! choice of parameterization for canopy emissivity
+snowIncept                      lightSnow       ! choice of parameterization for snow interception
+windPrfile                      logBelowCanopy  ! choice of wind profile through the canopy
+astability                      louisinv        ! choice of stability function
+canopySrad                      BeersLaw        ! choice of canopy shortwave radiation method
+alb_method                      conDecay        ! choice of albedo representation
+compaction                      anderson        ! choice of compaction routine
+snowLayers                      CLM_2010        ! choice of method to combine and sub-divide snow layers
+thCondSnow                      jrdn1991        ! choice of thermal conductivity representation for snow
+thCondSoil                      funcSoilWet     ! choice of thermal conductivity representation for soil
+spatial_gw                      localColumn     ! choice of method for the spatial representation of groundwater
+subRouting                      timeDlay        ! choice of method for sub-grid routing
+infRateMax                      GreenAmpt       ! infiltration parameterization
+surfRun_SE                      homegrown_SE    ! saturation-excess runoff parameterization
+nrgConserv                      enthalpyForm    ! choice of variable in either energy backward Euler residual or IDA state variable
+read_force                      readFullSeries  ! method used to read forcing data (per step or full read)
+write_buff                      writeFullSeries ! method used to read forcing data (per step or full read
 ! ***********************************************************************************************
 ! ***** description of the options available -- nothing below this point is read ****************
 ! ***********************************************************************************************
@@ -65,6 +70,7 @@ subRouting                      timeDlay        ! (29) choice of method for sub-
 ! itertive  ! iterative
 ! non_iter  ! non-iterative
 ! itersurf  ! iterate only on the surface energy balance
+! ida       ! using sundials (typically x5 slower runtime)
 ! -----------------------------------------------------------------------------------------------
 ! (08) method used to calculate flux derivatives
 ! numericl  ! numerical derivatives
