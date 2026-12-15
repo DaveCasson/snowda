@@ -3,7 +3,11 @@
 Used by ``notebooks/results_processing/compare_runs.ipynb``. Everything here
 reads the ``evaluation/`` folder each run writes; no model output is needed.
 
-Runs are grouped by *method*: Deterministic, Open loop, SIS and SIR. Historic
+Runs are grouped by *method*: Deterministic, Open loop, SIS and SIR, plus
+Climatology, the observed flow of the other years scored by the same code as
+the runs (``climatology`` estimate in ``historic/``, ``climatology_by_issue.csv``
+in ``forecast/``). Climatology is the default reference, so every score is
+compared with a benchmark that does not depend on another run. Historic
 runs are compared on the water years they share, forecast runs on the issue
 dates they share. A difference is always ``run - reference`` in the score's
 own units; ``improvement`` flips the sign for scores where lower is better,
@@ -18,6 +22,7 @@ that folder is present.
 from __future__ import annotations
 
 import json
+import warnings
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
@@ -29,12 +34,16 @@ import xarray as xr
 
 from snowda.config.run_modes import FORECAST_MODES
 
+CLIMATOLOGY = "Climatology"
 DETERMINISTIC = "Deterministic"
 OPEN_LOOP = "Open loop"
 SIS = "SIS"
 SIR = "SIR"
-CLIMATOLOGY = "Climatology"
-METHODS = (DETERMINISTIC, OPEN_LOOP, SIS, SIR)
+METHODS = (CLIMATOLOGY, DETERMINISTIC, OPEN_LOOP, SIS, SIR)
+# The reference every comparison uses unless told otherwise.
+DEFAULT_REFERENCE = CLIMATOLOGY
+# Estimate name of the scored climatology in each run's historic tables.
+CLIMATOLOGY_ESTIMATE = "climatology"
 
 # Skill scores whose zero is observed streamflow climatology.
 CLIMATOLOGY_ZERO = frozenset(
@@ -87,6 +96,18 @@ HIGHER_IS_BETTER = frozenset(
         "peak_crpss_mean",
         "bss",
         "coverage_80",
+        "rpss",
+        "rpss_mean",
+        "volume_rpss",
+        "volume_rpss_mean",
+        "peak_rpss",
+        "peak_rpss_mean",
+        "roc_auc_below_normal",
+        "roc_auc_above_normal",
+        "volume_roc_auc_below_normal",
+        "volume_roc_auc_above_normal",
+        "peak_roc_auc_below_normal",
+        "peak_roc_auc_above_normal",
     }
 )
 # Scores whose best value is a target rather than an extreme.
@@ -202,6 +223,14 @@ class RunResult:
     @cached_property
     def forecast_summary(self) -> dict[str, Any]:
         return _read_json(self.evaluation_dir / "forecast" / "summary.json")
+
+    @cached_property
+    def forecast_climatology_scores(self) -> Optional[pd.DataFrame]:
+        """Per-issue scores of the observed climatology on this run's issue dates."""
+        return _read_csv(
+            self.evaluation_dir / "forecast" / "climatology_by_issue.csv",
+            parse_dates=["init_time"],
+        )
 
     @cached_property
     def forecast_metrics(self) -> Optional[xr.Dataset]:
@@ -405,6 +434,10 @@ def historic_entries(runs: dict[str, RunResult]) -> list[HistoricEntry]:
     Dedicated historic runs are preferred over the historic leg of an ESP run;
     SIR has only the ESP run. The estimate is the run's primary one: the
     weighted estimate for assimilating runs, the ensemble otherwise.
+
+    Climatology is the ``climatology`` estimate of the first of those runs
+    that has one, scored on that run's days. It depends only on the
+    observations, so it is the same for every run covering those days.
     """
     by_method: dict[str, HistoricEntry] = {}
     ranked = sorted(
@@ -414,11 +447,24 @@ def historic_entries(runs: dict[str, RunResult]) -> list[HistoricEntry]:
     for run in ranked:
         if run.historic_scores is None or run.method not in METHODS:
             continue
+        if CLIMATOLOGY not in by_method and _has_climatology(run):
+            by_method[CLIMATOLOGY] = HistoricEntry(CLIMATOLOGY, run, CLIMATOLOGY_ESTIMATE)
         if run.method in by_method:
             continue
         estimate = run.primary_estimate or str(run.historic_scores["estimate"].iloc[0])
         by_method[run.method] = HistoricEntry(run.method, run, estimate)
+    if CLIMATOLOGY not in by_method and by_method:
+        warnings.warn(
+            "No run has a scored climatology (evaluated before it was added); re-score "
+            "the runs with `python -m snowda.workflows.evaluate_run <run_dir>` to compare "
+            "against climatology.",
+            stacklevel=2,
+        )
     return [by_method[method] for method in METHODS if method in by_method]
+
+
+def _has_climatology(run: RunResult) -> bool:
+    return CLIMATOLOGY_ESTIMATE in set(run.historic_scores["estimate"])
 
 
 def historic_scores(entries: Sequence[HistoricEntry], window: str = "season") -> pd.DataFrame:
@@ -434,13 +480,31 @@ def historic_scores(entries: Sequence[HistoricEntry], window: str = "season") ->
 
 # Scores that compare a single trace with an ensemble unfairly (CRPS of one
 # trace is its absolute error) or are undefined for one member.
-ENSEMBLE_ONLY_METRICS = frozenset({"crps", "crpss", "spread_skill", "coverage_80", "peak_crps", "volume_crps"})
+ENSEMBLE_ONLY_METRICS = frozenset(
+    {
+        "crps",
+        "crpss",
+        "spread_skill",
+        "coverage_80",
+        "peak_crps",
+        "volume_crps",
+        # A single trace issues only 0/1 category probabilities.
+        "rps",
+        "rpss",
+        "roc_auc_below_normal",
+        "roc_auc_above_normal",
+    }
+)
 
 HISTORIC_SUMMARY_METRICS = (
     "kge",
     "nse",
     "crps",
     "crpss",
+    "rps",
+    "rpss",
+    "roc_auc_below_normal",
+    "roc_auc_above_normal",
     "mse_skill",
     "mae_skill",
     "anomaly_correlation",
@@ -635,7 +699,7 @@ def paired_skill_table(
     metrics: Sequence[str],
     *,
     key: str,
-    reference: str = OPEN_LOOP,
+    reference: str = DEFAULT_REFERENCE,
     group: Optional[str] = None,
     **kwargs: Any,
 ) -> pd.DataFrame:
@@ -668,7 +732,7 @@ def paired_table(
     metrics: Sequence[str],
     *,
     key: str,
-    reference: str = OPEN_LOOP,
+    reference: str = DEFAULT_REFERENCE,
     group: Optional[str] = None,
     **kwargs: Any,
 ) -> pd.DataFrame:
@@ -728,7 +792,8 @@ def paired_against_climatology(
     rows = []
     groups = [(None, scores)] if group is None else list(scores.groupby(group, sort=True))
     for group_value, frame in groups:
-        for method in [m for m in METHODS if m in set(frame["method"])]:
+        # Climatology's own rows would only be compared with themselves.
+        for method in [m for m in METHODS if m != CLIMATOLOGY and m in set(frame["method"])]:
             other = frame[frame["method"] == method].set_index(key)
             for metric in metrics:
                 if metric not in other:
@@ -797,7 +862,8 @@ def seasonal_error_profile(
         out[(method, "bias")] = grouped["bias"].mean()
         climatology = grouped["clim"].mean()
     table = pd.DataFrame(out)
-    table[("Climatology", "crps")] = climatology
+    if (CLIMATOLOGY, "crps") not in table:
+        table[(CLIMATOLOGY, "crps")] = climatology
     table = table.sort_index().iloc[:365]
     smoothed = table.rolling(window_days, center=True, min_periods=1).mean()
     smoothed.index.name = "day_of_water_year"
@@ -864,12 +930,30 @@ def bias_corrected_forecast_runs(runs: dict[str, RunResult]) -> dict[str, RunRes
 
 
 def forecast_scores(runs: dict[str, RunResult]) -> pd.DataFrame:
-    """Per-issue scores of every forecast run, long format with a ``method`` column."""
+    """Per-issue scores of every forecast run, long format with a ``method`` column.
+
+    Climatology rows come from the first run with ``climatology_by_issue.csv``,
+    extended with the issue dates of the other runs that it lacks.
+    """
     frames = []
+    climatology = []
     for method, run in runs.items():
         table = run.forecast_scores.copy()
         table.insert(0, "method", method)
         frames.append(table)
+        climo = getattr(run, "forecast_climatology_scores", None)
+        if climo is not None:
+            climatology.append(climo)
+    if climatology:
+        climo = pd.concat(climatology, ignore_index=True).drop_duplicates("init_time")
+        climo.insert(0, "method", CLIMATOLOGY)
+        frames.insert(0, climo)
+    elif runs:
+        warnings.warn(
+            "No forecast run has climatology_by_issue.csv (evaluated before it was "
+            "added); re-score the runs to compare forecasts against climatology.",
+            stacklevel=2,
+        )
     return pd.concat(frames, ignore_index=True)
 
 
@@ -877,6 +961,11 @@ FORECAST_SUMMARY_METRICS = (
     "crpss_mean",
     "volume_crpss_mean",
     "peak_crpss_mean",
+    "rpss_mean",
+    "volume_rpss_mean",
+    "peak_rpss_mean",
+    "volume_roc_auc_below_normal",
+    "volume_roc_auc_above_normal",
     "volume_bias_pct",
     "volume_mean_abs_error_pct",
     "volume_correlation",
@@ -887,14 +976,31 @@ FORECAST_SUMMARY_METRICS = (
 def forecast_summary(runs: dict[str, RunResult]) -> pd.DataFrame:
     """Scores per issue month and method, from each run's ``summary.json`` and metrics."""
     rows = []
+    sources = []
     for method, run in runs.items():
-        months = run.forecast_summary.get("by_issue_month", {})
-        metrics = run.forecast_metrics
+        sources.append((method, run.forecast_summary.get("by_issue_month", {}), run.forecast_metrics))
+    climatology = next(
+        (
+            run.forecast_summary["climatology_by_issue_month"]
+            for run in runs.values()
+            if run.forecast_summary.get("climatology_by_issue_month")
+        ),
+        None,
+    )
+    if climatology is not None:
+        sources.insert(0, (CLIMATOLOGY, climatology, None))
+    for method, months, metrics in sources:
         for month, values in months.items():
             row = {"init_month": month, "method": method, "n_forecasts": values.get("n_forecasts")}
             row.update({metric: values.get(metric, np.nan) for metric in FORECAST_SUMMARY_METRICS})
             # Likelihood-weighted event skill (evaluations from this version on).
-            row.update({k: v for k, v in values.items() if k.startswith(("bss_weighted_", "n_events_"))})
+            row.update(
+                {
+                    k: v
+                    for k, v in values.items()
+                    if k.startswith(("bss_weighted_", "n_events_", "roc_auc_"))
+                }
+            )
             if metrics is not None and "bss" in metrics and month in metrics["init_month"].values:
                 for period in metrics["return_period"].values:
                     row[f"bss_unweighted_{int(period)}y"] = float(
@@ -906,24 +1012,33 @@ def forecast_summary(runs: dict[str, RunResult]) -> pd.DataFrame:
 
 def lead_skill_against_reference(
     runs: dict[str, RunResult],
-    reference: str = OPEN_LOOP,
+    reference: str = DEFAULT_REFERENCE,
     *,
     lead_block: int = 7,
 ) -> pd.DataFrame:
-    """CRPS skill of each run against the reference run, by issue month and lead.
+    """CRPS skill of each run against the reference, by issue month and lead.
 
     ``1 - mean CRPS(run) / mean CRPS(reference)`` over the issues both have,
-    on lead blocks of ``lead_block`` days. Needs ``forecast/series.nc`` with
-    ``crps`` (written by evaluations from this version on).
+    on lead blocks of ``lead_block`` days. With ``reference`` Climatology the
+    reference CRPS is each run's own ``crps_ref`` (the CRPSS by lead).
+    Needs ``forecast/series.nc`` with ``crps``.
     """
+    against_climatology = reference == CLIMATOLOGY
     base = runs.get(reference)
-    if base is None or base.forecast_series is None or "crps" not in base.forecast_series:
+    if not against_climatology and (
+        base is None or base.forecast_series is None or "crps" not in base.forecast_series
+    ):
         return pd.DataFrame()
     rows = []
     for method, run in runs.items():
         if method == reference or run.forecast_series is None or "crps" not in run.forecast_series:
             continue
-        a, b = xr.align(run.forecast_series["crps"], base.forecast_series["crps"], join="inner")
+        if against_climatology:
+            if "crps_ref" not in run.forecast_series:
+                continue
+            a, b = run.forecast_series["crps"], run.forecast_series["crps_ref"]
+        else:
+            a, b = xr.align(run.forecast_series["crps"], base.forecast_series["crps"], join="inner")
         months = run.forecast_series["init_month"].sel(init_time=a["init_time"]).values
         for month in sorted(set(months)):
             pick = months == month
@@ -1064,7 +1179,7 @@ def key_findings(
     historic: pd.DataFrame,
     forecast: Optional[pd.DataFrame] = None,
     *,
-    reference: str = OPEN_LOOP,
+    reference: str = DEFAULT_REFERENCE,
 ) -> list[str]:
     """Plain-language statements from paired tables, significant results first."""
     labels = {
@@ -1079,6 +1194,13 @@ def key_findings(
         "volume_crpss": "volume CRPSS",
         "crpss_mean": "mean CRPSS",
         "peak_crpss": "peak CRPSS",
+        "rps": "RPS",
+        "rpss": "RPSS",
+        "rps_mean": "mean RPS",
+        "rpss_mean": "mean RPSS",
+        "volume_rps": "volume RPS",
+        "volume_rpss": "volume RPSS",
+        "peak_rps": "peak RPS",
     }
 
     def describe(row: Any, where: str) -> str:
@@ -1108,3 +1230,333 @@ def key_findings(
         for row in forecast.sort_values("significant", ascending=False).itertuples():
             lines.append(describe(row, f"(forecasts issued {row.init_month})"))
     return lines
+
+
+# ---- skill against climatology, with uncertainty (publication figures) ----
+#
+# Every skill below is ``1 - mean(score) / mean(climatology score)`` over the
+# cases the run and climatology share (a ratio of means), with a percentile
+# bootstrap interval that resamples those cases, the same cases for run and
+# climatology, so the pairing is kept. Cases are water years for historic
+# scores and issue dates for forecasts.
+
+# Error scores (lower is better) with a climatology value in the historic table.
+# ``mse`` is ``rmse ** 2`` per water year; its skill is the MSE skill score.
+HISTORIC_SKILL_SCORES = ("crps", "rps", "mse", "mae", "volume_crps", "peak_crps")
+# Error scores with a climatology value in the per-issue forecast table.
+FORECAST_SKILL_SCORES = (
+    "crps_mean",
+    "rps_mean",
+    "volume_crps",
+    "volume_rps",
+    "peak_crps",
+    "peak_rps",
+)
+
+
+def _with_mse(scores: pd.DataFrame) -> pd.DataFrame:
+    if "rmse" in scores and "mse" not in scores:
+        return scores.assign(mse=scores["rmse"] ** 2)
+    return scores
+
+
+def skill_vs_climatology(
+    scores: pd.DataFrame,
+    metrics: Sequence[str],
+    *,
+    key: str,
+    group: Optional[str] = None,
+    include_single_trace: bool = False,
+    n_boot: int = 4000,
+    block: int = 1,
+    ci_level: float = 0.9,
+    seed: int = 0,
+) -> pd.DataFrame:
+    """Skill of every method against climatology, with a bootstrap interval.
+
+    ``scores`` is a long table with a Climatology method (``historic_scores``
+    or ``forecast_scores``); ``key`` is ``water_year`` or ``init_time``.
+    One row per method (and ``group``) and metric: ``skill``, ``ci_lower``,
+    ``ci_upper`` and the number of cases ``n``. A single trace is left out of
+    probabilistic scores (``ENSEMBLE_ONLY_METRICS``) unless
+    ``include_single_trace``; its CRPS is its absolute error.
+    """
+    scores = _with_mse(scores)
+    if CLIMATOLOGY not in set(scores["method"]):
+        raise ValueError(
+            "The scores have no Climatology rows; re-score the runs with "
+            "`python -m snowda.workflows.evaluate_run <run_dir>`."
+        )
+    present = [metric for metric in metrics if metric in scores]
+    table = paired_skill_table(
+        scores,
+        present,
+        key=key,
+        reference=CLIMATOLOGY,
+        group=group,
+        n_boot=n_boot,
+        block=block,
+        ci_level=ci_level,
+        seed=seed,
+    )
+    if table.empty:
+        return table
+    if not include_single_trace:
+        single = (table["method"] == DETERMINISTIC) & table["metric"].isin(ENSEMBLE_ONLY_METRICS)
+        table = table[~single]
+    table = table.assign(ci_level=float(ci_level))
+    return table.reset_index(drop=True)
+
+
+def _bootstrap_counts(n_cases: int, n_boot: int, seed: int) -> np.ndarray:
+    """``(n_boot, n_cases)`` counts of each case in a resample with replacement."""
+    rng = np.random.default_rng(seed)
+    draws = rng.integers(0, n_cases, size=(n_boot, n_cases))
+    counts = np.zeros((n_boot, n_cases))
+    np.add.at(counts, (np.repeat(np.arange(n_boot), n_cases), draws.ravel()), 1.0)
+    return counts
+
+
+def _ratio_skill_with_ci(
+    numerator: np.ndarray,
+    denominator: np.ndarray,
+    *,
+    n_boot: int,
+    ci_level: float,
+    seed: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Skill ``1 - sum(num) / sum(den)`` over cases (rows), per column, with an interval.
+
+    ``numerator`` and ``denominator`` are ``(case, column)`` sums of the run
+    and climatology scores, zero where a case does not count.
+    """
+    with np.errstate(invalid="ignore", divide="ignore"):
+        skill = 1.0 - numerator.sum(axis=0) / denominator.sum(axis=0)
+        counts = _bootstrap_counts(numerator.shape[0], n_boot, seed)
+        resampled = 1.0 - (counts @ numerator) / (counts @ denominator)
+    alpha = (1.0 - ci_level) / 2.0
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=RuntimeWarning)
+        lower, upper = np.nanquantile(resampled, [alpha, 1.0 - alpha], axis=0)
+    valid = denominator.sum(axis=0) > 0
+    return (
+        np.where(valid, skill, np.nan),
+        np.where(valid, lower, np.nan),
+        np.where(valid, upper, np.nan),
+    )
+
+
+def _window_sums(values: np.ndarray, window: int) -> np.ndarray:
+    """Centred running sum along the last axis; the window shrinks at the ends."""
+    kernel = np.ones(int(window))
+    return np.apply_along_axis(lambda row: np.convolve(row, kernel, mode="same"), -1, values)
+
+
+def seasonal_skill_vs_climatology(
+    entries: Sequence[HistoricEntry],
+    *,
+    score: str = "crps",
+    window_days: int = 31,
+    n_boot: int = 1000,
+    ci_level: float = 0.9,
+    seed: int = 0,
+) -> pd.DataFrame:
+    """Skill against climatology through the water year, with a bootstrap interval.
+
+    For each day of the water year, ``1 - sum CRPS / sum climatology CRPS``
+    over the water years and the ``window_days`` days centred on it
+    (``score`` ``rps`` for the ranked probability score). The interval
+    resamples water years. Only days scored by every method count, so the
+    curves share one sample. Columns: ``method``, ``day_of_water_year``,
+    ``skill``, ``ci_lower``, ``ci_upper``.
+    """
+    runs = [entry for entry in entries if entry.method != CLIMATOLOGY]
+    pieces: dict[str, pd.DataFrame] = {}
+    for entry in runs:
+        series = entry.run.historic_series
+        name = f"{entry.estimate}_{score}"
+        if series is None or name not in series or f"{score}_climatology" not in series:
+            continue
+        if entry.method == DETERMINISTIC and score in ENSEMBLE_ONLY_METRICS:
+            continue
+        pieces[entry.method] = pd.DataFrame(
+            {"run": series[name].values, "clim": series[f"{score}_climatology"].values},
+            index=pd.DatetimeIndex(series["time"].values),
+        )
+    if not pieces:
+        return pd.DataFrame()
+    common = None
+    for frame in pieces.values():
+        valid = frame.dropna().index
+        common = valid if common is None else common.intersection(valid)
+    start_month = int(runs[0].run.historic_summary.get("water_year_start_month", 10) or 10)
+    index = pd.DatetimeIndex(common)
+    first_year = index.year - (index.month < start_month).astype(int)
+    starts = pd.DatetimeIndex(
+        pd.to_datetime({"year": first_year, "month": start_month, "day": 1})
+    )
+    day = np.minimum(np.asarray((index - starts).days), 364)
+    years, year_index = np.unique(np.asarray(first_year), return_inverse=True)
+    rows = []
+    for method, frame in pieces.items():
+        frame = frame.loc[common]
+        num = np.zeros((years.size, 365))
+        den = np.zeros((years.size, 365))
+        np.add.at(num, (year_index, day), frame["run"].to_numpy(float))
+        np.add.at(den, (year_index, day), frame["clim"].to_numpy(float))
+        skill, lower, upper = _ratio_skill_with_ci(
+            _window_sums(num, window_days),
+            _window_sums(den, window_days),
+            n_boot=n_boot,
+            ci_level=ci_level,
+            seed=seed,
+        )
+        rows.append(
+            pd.DataFrame(
+                {
+                    "method": method,
+                    "day_of_water_year": np.arange(365),
+                    "skill": skill,
+                    "ci_lower": lower,
+                    "ci_upper": upper,
+                    "n_water_years": int(years.size),
+                }
+            )
+        )
+    return pd.concat(rows, ignore_index=True)
+
+
+def lead_skill_vs_climatology(
+    runs: dict[str, RunResult],
+    *,
+    score: str = "crps",
+    lead_block: int = 7,
+    n_boot: int = 1000,
+    ci_level: float = 0.9,
+    seed: int = 0,
+) -> pd.DataFrame:
+    """Forecast skill against climatology by issue month and lead block, with an interval.
+
+    ``1 - sum CRPS / sum climatology CRPS`` over the issues of the month and
+    the ``lead_block`` days of the block, from ``forecast/series.nc``
+    (``crps`` and ``crps_ref``; ``score`` ``rps`` for ``rps`` / ``rps_ref``).
+    The interval resamples issue dates. Columns: ``method``, ``init_month``,
+    ``lead_start``, ``skill``, ``ci_lower``, ``ci_upper``, ``n_issues``.
+    """
+    rows = []
+    for method, run in runs.items():
+        series = run.forecast_series
+        if series is None or score not in series or f"{score}_ref" not in series:
+            continue
+        months = np.asarray(series["init_month"].values).astype(str)
+        for month in sorted(set(months)):
+            pick = months == month
+            run_score = np.asarray(series[score].values, dtype=float)[pick]
+            ref_score = np.asarray(series[f"{score}_ref"].values, dtype=float)[pick]
+            valid = np.isfinite(run_score) & np.isfinite(ref_score)
+            n_lead = run_score.shape[1]
+            blocks = np.arange(n_lead) // int(lead_block)
+            n_blocks = int(blocks.max()) + 1
+            num = np.zeros((run_score.shape[0], n_blocks))
+            den = np.zeros((run_score.shape[0], n_blocks))
+            for b in range(n_blocks):
+                cols = blocks == b
+                num[:, b] = np.where(valid[:, cols], run_score[:, cols], 0.0).sum(axis=1)
+                den[:, b] = np.where(valid[:, cols], ref_score[:, cols], 0.0).sum(axis=1)
+            skill, lower, upper = _ratio_skill_with_ci(
+                num, den, n_boot=n_boot, ci_level=ci_level, seed=seed
+            )
+            for b in range(n_blocks):
+                if not np.isfinite(skill[b]):
+                    continue
+                rows.append(
+                    {
+                        "method": method,
+                        "init_month": month,
+                        "lead_start": b * int(lead_block),
+                        "skill": float(skill[b]),
+                        "ci_lower": float(lower[b]),
+                        "ci_upper": float(upper[b]),
+                        "n_issues": int((den[:, b] > 0).sum()),
+                    }
+                )
+    return pd.DataFrame(rows)
+
+
+def _auc_mann_whitney(probability: np.ndarray, observed: np.ndarray) -> float:
+    """ROC area as the Mann-Whitney probability that an event outranks a non-event.
+
+    Ties count one half. This equals the trapezoidal area of the empirical
+    ROC through every distinct probability.
+    """
+    events = probability[observed == 1]
+    others = probability[observed == 0]
+    if events.size == 0 or others.size == 0:
+        return float("nan")
+    greater = (events[:, None] > others[None, :]).sum()
+    ties = (events[:, None] == others[None, :]).sum()
+    return float((greater + 0.5 * ties) / (events.size * others.size))
+
+
+def roc_vs_climatology(
+    scores: pd.DataFrame,
+    *,
+    prefix: str = "volume",
+    n_boot: int = 2000,
+    ci_level: float = 0.9,
+    seed: int = 0,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """ROC curves and areas of the outer categories, pooled over issue dates.
+
+    ``scores`` is ``forecast_scores`` (with Climatology rows); the events are
+    ``{prefix}`` below and above normal. Returns the curves (``method``,
+    ``event``, ``pofd``, ``pod``) and the areas (``method``, ``event``,
+    ``auc``, ``ci_lower``, ``ci_upper``, ``n``, ``n_events``); the interval
+    resamples issue dates.
+    """
+    from snowda.adapters.scores import roc_diagram
+
+    curves = []
+    areas = []
+    alpha = (1.0 - ci_level) / 2.0
+    for method in [m for m in METHODS if m in set(scores["method"])]:
+        rows = scores[scores["method"] == method]
+        for event in ("below_normal", "above_normal"):
+            p_col, o_col = f"{prefix}_p_{event}", f"{prefix}_obs_{event}"
+            if p_col not in rows or o_col not in rows:
+                continue
+            pair = rows[[p_col, o_col]].dropna()
+            p = pair[p_col].to_numpy(float)
+            o = pair[o_col].to_numpy(float)
+            if p.size == 0 or np.all(o == o[0]):
+                continue
+            diagram = roc_diagram(
+                xr.DataArray(p, dims=("sample",)),
+                xr.DataArray(o, dims=("sample",)),
+                reduce_dims="sample",
+            )
+            curve = pd.DataFrame(
+                {"pofd": diagram["POFD"].values, "pod": diagram["POD"].values}
+            ).sort_values(["pofd", "pod"])
+            curves.append(curve.assign(method=method, event=event))
+            rng = np.random.default_rng(seed)
+            boot = np.array(
+                [
+                    _auc_mann_whitney(p[i], o[i])
+                    for i in rng.integers(0, p.size, size=(n_boot, p.size))
+                ]
+            )
+            lower, upper = np.nanquantile(boot, [alpha, 1.0 - alpha])
+            areas.append(
+                {
+                    "method": method,
+                    "event": event,
+                    "auc": float(diagram["AUC"]),
+                    "ci_lower": float(lower),
+                    "ci_upper": float(upper),
+                    "n": int(p.size),
+                    "n_events": int(o.sum()),
+                    "ci_level": float(ci_level),
+                }
+            )
+    return pd.concat(curves, ignore_index=True) if curves else pd.DataFrame(), pd.DataFrame(areas)

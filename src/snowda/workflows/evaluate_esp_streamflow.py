@@ -20,9 +20,11 @@ from snowda.adapters.scores import (
     false_alarm_ratio,
     probability_of_detection,
     rank_histogram,
+    roc_auc,
     skill_score,
 )
 from snowda.config.loader import load_config
+from snowda.config.pysummada import _load_category_quantiles
 from snowda.config.run_dir import (
     git_commit_hash,
     make_run_dir,
@@ -72,6 +74,10 @@ ESP_CRPS_METHOD = "ecdf"
 # Skill scores are ``1 - mean(score) / mean(score_ref)`` over the forecasts
 # pooled (Murphy 1988; Wilks 2019), not the mean of per-forecast skill.
 SKILL_AGGREGATION = "ratio_of_means"
+# Ranked probability score categories: terciles of the observed climatology.
+DEFAULT_CATEGORY_QUANTILES = (1.0 / 3.0, 2.0 / 3.0)
+# The outer categories, whose forecast probabilities enter the ROC.
+CATEGORY_EVENTS = ("below_normal", "above_normal")
 
 
 def _exclude_years_for_forecast(
@@ -474,6 +480,211 @@ def _score_volume_group(
     return volume_crps, volume_ref, volume_crpss
 
 
+CATEGORICAL_PREDICTANDS = ("volume", "peak")
+
+
+def categorical_scores(
+    values: np.ndarray,
+    weights: np.ndarray | None,
+    observed: np.ndarray,
+    reference: np.ndarray,
+    quantiles: Sequence[float],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Forecast and climatology RPS, forecast CDF and observed CDF for each row.
+
+    ``values`` is ``(row, member)`` and ``reference`` ``(row, climo_year)``;
+    the category boundaries are quantiles of ``reference``, so the
+    climatology issues (about) equal category probabilities.
+    """
+    # Imported here: importing snowda.evaluation at module load would cycle
+    # back through snowda.evaluation.forecast, which imports this module.
+    from snowda.evaluation.ensemble_scores import (
+        category_edges,
+        observed_cumulative,
+        ranked_probability_score,
+        weighted_cumulative_probabilities,
+    )
+    from snowda.evaluation.weights import effective_weights
+
+    edges = category_edges(reference, quantiles)
+    obs_cdf = observed_cumulative(observed, edges)
+    cdf = weighted_cumulative_probabilities(values, effective_weights(values, weights), edges)
+    ref_cdf = weighted_cumulative_probabilities(
+        reference, effective_weights(reference, None), edges
+    )
+    return (
+        ranked_probability_score(cdf, obs_cdf),
+        ranked_probability_score(ref_cdf, obs_cdf),
+        cdf,
+        obs_cdf,
+    )
+
+
+def issue_rps_scores(
+    forecast: EspPairedForecast,
+    obs: xr.DataArray,
+    weights: np.ndarray | None,
+    quantiles: Sequence[float],
+    *,
+    exclude_verification_year: bool,
+) -> tuple[dict[str, float], xr.DataArray, xr.DataArray]:
+    """RPS columns of one issue, and its daily RPS and climatology RPS by lead.
+
+    Daily flow is put in categories of the observed flow on the same calendar
+    day in other years; volume and peak in categories of the observed volume
+    and peak over the same calendar window in other years. These are the
+    climatologies the CRPS skill uses. The columns also carry the forecast
+    probability and outcome of the lowest and highest volume and peak
+    categories, the inputs to the ROC.
+    """
+    from snowda.evaluation.ensemble_scores import outer_category_events
+
+    exclude = _exclude_years_for_forecast(forecast, exclude_verification_year)
+    values = np.asarray(forecast.fcst.transpose("lead", ENSEMBLE_DIM).values, dtype=float)
+    climo = observational_climatology_ensemble(
+        obs, forecast.valid_time, exclude_years=exclude
+    )
+    daily_rps, daily_ref, _, _ = categorical_scores(
+        values,
+        weights,
+        np.asarray(forecast.obs.values, dtype=float),
+        np.asarray(climo.transpose(..., CLIMO_MEMBER_DIM).values, dtype=float),
+        quantiles,
+    )
+    paired = np.isfinite(daily_rps) & np.isfinite(daily_ref)
+    lead = forecast.fcst["lead"].values
+    out: dict[str, float] = {
+        "n_lead_rps": int(paired.sum()),
+        "rps_mean": float(np.mean(daily_rps[paired])) if paired.any() else np.nan,
+        "rps_ref_mean": float(np.mean(daily_ref[paired])) if paired.any() else np.nan,
+    }
+    out["rpss_mean"] = (
+        1.0 - out["rps_mean"] / out["rps_ref_mean"]
+        if paired.any() and out["rps_ref_mean"] > 0
+        else np.nan
+    )
+    fcst_volume, obs_volume = volume_over_horizon(forecast.fcst, forecast.obs)
+    fcst_peak, obs_peak = peak_over_horizon(forecast.fcst, forecast.obs)
+    horizon = {
+        "volume": (
+            fcst_volume,
+            obs_volume,
+            climatology_window_volumes(obs, forecast.valid_time, exclude_years=exclude),
+        ),
+        "peak": (
+            fcst_peak,
+            obs_peak,
+            climatology_window_peaks(
+                obs, forecast.init_time, int(forecast.fcst.sizes["lead"]), exclude_years=exclude
+            ),
+        ),
+    }
+    for prefix in CATEGORICAL_PREDICTANDS:
+        member_values, observed, reference = horizon[prefix]
+        rps, rps_ref, cdf, obs_cdf = categorical_scores(
+            np.asarray(member_values.transpose(ENSEMBLE_DIM).values, dtype=float)[None, :],
+            weights,
+            np.atleast_1d(np.asarray(observed, dtype=float)),
+            np.asarray(reference.values, dtype=float)[None, :],
+            quantiles,
+        )
+        out[f"{prefix}_rps"] = float(rps[0])
+        out[f"{prefix}_rps_ref"] = float(rps_ref[0])
+        out[f"{prefix}_rpss"] = (
+            1.0 - float(rps[0]) / float(rps_ref[0])
+            if np.isfinite(rps[0]) and np.isfinite(rps_ref[0]) and rps_ref[0] > 0
+            else np.nan
+        )
+        for event, (probability, outcome) in outer_category_events(cdf, obs_cdf).items():
+            out[f"{prefix}_p_{event}"] = float(probability[0])
+            out[f"{prefix}_obs_{event}"] = float(outcome[0])
+    init = pd.Timestamp(forecast.init_time)
+    by_lead = [
+        xr.DataArray(score, dims=("lead",), coords={"lead": lead}).expand_dims(init_time=[init])
+        for score in (daily_rps, daily_ref)
+    ]
+    return out, by_lead[0], by_lead[1]
+
+
+def _score_rps_group(
+    forecasts: Sequence[EspPairedForecast],
+    obs: xr.DataArray,
+    quantiles: Sequence[float],
+    *,
+    exclude_verification_year: bool,
+) -> tuple[xr.DataArray, xr.DataArray, pd.DataFrame]:
+    """Daily RPS and climatology RPS by issue and lead, and each issue's columns.
+
+    The columns are those of ``issue_rps_scores``: volume and peak RPS and
+    the outer-category probabilities and outcomes, indexed by issue time.
+    """
+    rps_items: list[xr.DataArray] = []
+    ref_items: list[xr.DataArray] = []
+    rows: dict[pd.Timestamp, dict[str, float]] = {}
+    for forecast in forecasts:
+        columns, rps, rps_ref = issue_rps_scores(
+            forecast,
+            obs,
+            member_weights(forecast.fcst),
+            quantiles,
+            exclude_verification_year=exclude_verification_year,
+        )
+        rps_items.append(rps)
+        ref_items.append(rps_ref)
+        rows[pd.Timestamp(forecast.init_time)] = columns
+    rps_by_init = xr.concat(rps_items, dim="init_time", join="outer").rename("rps")
+    ref_by_init = xr.concat(ref_items, dim="init_time", join="outer").rename("rps_ref")
+    issues = pd.DataFrame.from_dict(rows, orient="index")
+    issues.index.name = "init_time"
+    return rps_by_init, ref_by_init, issues
+
+
+def _category_roc_auc(issues: pd.DataFrame, prefix: str) -> xr.DataArray:
+    """ROC area of the outer categories of ``prefix``, pooled over the issues."""
+    areas = [
+        roc_auc(
+            issues[f"{prefix}_p_{event}"].to_numpy(dtype=float),
+            issues[f"{prefix}_obs_{event}"].to_numpy(dtype=float),
+        )
+        if f"{prefix}_p_{event}" in issues
+        else np.nan
+        for event in CATEGORY_EVENTS
+    ]
+    out = xr.DataArray(
+        np.asarray(areas, dtype=float),
+        dims=("category",),
+        coords={"category": list(CATEGORY_EVENTS)},
+        name=f"{prefix}_roc_auc",
+    )
+    out.attrs["long_name"] = (
+        f"ROC area of the forecast probability of the lowest and highest {prefix} category"
+    )
+    out.attrs["units"] = "1"
+    return out
+
+
+def _return_period_roc_auc(threshold_ds: xr.Dataset) -> xr.DataArray:
+    """ROC area of the peak-over-horizon exceedance of each return period."""
+    probability = threshold_ds["event_probability"]
+    observed = threshold_ds["event_observed"]
+    areas = [
+        roc_auc(
+            np.ravel(probability.sel(return_period=period).values),
+            np.ravel(observed.sel(return_period=period).values),
+        )
+        for period in probability["return_period"].values
+    ]
+    out = xr.DataArray(
+        np.asarray(areas, dtype=float),
+        dims=("return_period",),
+        coords={"return_period": probability["return_period"].values},
+        name="roc_auc",
+    )
+    out.attrs["long_name"] = "ROC area of the peak-over-horizon return-period event"
+    out.attrs["units"] = "1"
+    return out
+
+
 def _inits_with_a_score(
     scores: xr.DataArray, dim: str, reference: xr.DataArray | None = None
 ) -> tuple[xr.DataArray, xr.DataArray | None]:
@@ -820,6 +1031,7 @@ def compute_esp_metrics(
     bootstrap_circular: bool = True,
     bootstrap_ci_level: float = DEFAULT_BOOTSTRAP_CI_LEVEL,
     bootstrap_seed: int | None = DEFAULT_BOOTSTRAP_SEED,
+    category_quantiles: Sequence[float] = DEFAULT_CATEGORY_QUANTILES,
 ) -> xr.Dataset:
     """Score ESP forecasts and aggregate by forecast-initiation month.
 
@@ -852,6 +1064,17 @@ def compute_esp_metrics(
     diagram and ROC curve. Event probabilities use the member weights of
     likelihood-weighted issues. ``fair_brier`` (equal weights only) applies
     the fair correction to ``bs``.
+
+    ``rps``, ``rps_ref`` and ``rpss`` are the ranked probability score of
+    daily flow, that of the climatology, and its skill, by lead; ``rps_mean``
+    and ``rpss_mean`` pool issues and leads. The categories are bounded by
+    ``category_quantiles`` (terciles by default) of the same observed
+    climatology the CRPS skill uses. ``volume_rps`` and ``peak_rps`` (with
+    ``_ref`` and ``_rpss_mean``) score the volume and peak the same way,
+    per forecast. ``volume_roc_auc`` and ``peak_roc_auc`` are the ROC area of
+    the forecast probability of the lowest and highest category, pooled over
+    the issues of a month, and ``roc_auc`` that of each return-period event.
+    RPSS intervals are bootstrapped like the CRPSS ones.
 
     ``rank_histogram`` is the relative frequency of the observation's rank in
     the ensemble at each lead, pooled over forecasts that share an initiation
@@ -908,6 +1131,13 @@ def compute_esp_metrics(
             fcst_weights=peak_weights,
             any_weighted=any_weighted,
         )
+        rps_by_init, rps_ref_by_init, issues = _score_rps_group(
+            group,
+            obs,
+            category_quantiles,
+            exclude_verification_year=exclude_verification_year,
+        )
+        rps_paired, rps_ref_paired = _paired_valid(rps_by_init, rps_ref_by_init)
         rank_hist, rank_n = _score_rank_histogram_group(group)
         n_pairs = int(sum(item.n_pairs for item in group))
         n_members = int(max(item.n_members for item in group))
@@ -921,7 +1151,19 @@ def compute_esp_metrics(
             ).rename("crpss_mean"),
             "rank_histogram": rank_hist,
             "rank_histogram_n": xr.DataArray(rank_n, name="rank_histogram_n"),
+            "rps": rps_paired.mean("init_time", skipna=True).rename("rps"),
+            "rps_ref": rps_ref_paired.mean("init_time", skipna=True).rename("rps_ref"),
+            "rpss": ratio_of_means_skill(rps_by_init, rps_ref_by_init, "init_time").rename(
+                "rpss"
+            ),
+            "rps_mean": rps_paired.mean(skipna=True).rename("rps_mean"),
+            "rpss_mean": ratio_of_means_skill(
+                rps_by_init, rps_ref_by_init, ("init_time", "lead")
+            ).rename("rpss_mean"),
+            "roc_auc": _return_period_roc_auc(threshold_ds),
         }
+        month_vars["rps_ref"].attrs["long_name"] = "mean RPS of the observational climatology"
+        month_vars["rpss"].attrs["long_name"] = "RPSS by lead: 1 - mean RPS / mean climatology RPS"
         if bootstrap_iterations > 0:
             month_vars.update(
                 _interval_variables(
@@ -949,6 +1191,21 @@ def compute_esp_metrics(
                         **bootstrap_kwargs,
                     ),
                     units={"crpss": "1", "crpss_mean": "1"},
+                    ci_level=float(bootstrap_ci_level),
+                )
+            )
+            month_vars.update(
+                _interval_variables(
+                    _confidence_bounds(
+                        rps_by_init,
+                        {
+                            "rpss": ("init_time",),
+                            "rpss_mean": ("init_time", "lead"),
+                        },
+                        reference=rps_ref_by_init,
+                        **bootstrap_kwargs,
+                    ),
+                    units={"rpss": "1", "rpss_mean": "1"},
                     ci_level=float(bootstrap_ci_level),
                 )
             )
@@ -998,6 +1255,36 @@ def compute_esp_metrics(
                         ci_level=float(bootstrap_ci_level),
                     )
                 )
+            per_rps, per_rps_ref = (
+                xr.DataArray(
+                    issues[column].to_numpy(dtype=float),
+                    dims=("init_time",),
+                    coords={"init_time": issues.index.values},
+                    name=column,
+                )
+                for column in (f"{prefix}_rps", f"{prefix}_rps_ref")
+            )
+            per_rps.attrs.update(long_name=f"RPS of {prefix} in climatological categories", units="1")
+            per_rps_ref.attrs.update(long_name=f"RPS of the observational {prefix} climatology", units="1")
+            month_vars[f"{prefix}_rps"] = per_rps
+            month_vars[f"{prefix}_rps_ref"] = per_rps_ref
+            month_vars[f"{prefix}_rpss_mean"] = ratio_of_means_skill(
+                per_rps, per_rps_ref, "init_time"
+            ).rename(f"{prefix}_rpss_mean")
+            month_vars[f"{prefix}_roc_auc"] = _category_roc_auc(issues, prefix)
+            if bootstrap_iterations > 0:
+                month_vars.update(
+                    _interval_variables(
+                        _confidence_bounds(
+                            per_rps,
+                            {f"{prefix}_rpss_mean": ("init_time",)},
+                            reference=per_rps_ref,
+                            **bootstrap_kwargs,
+                        ),
+                        units={f"{prefix}_rpss_mean": "1"},
+                        ci_level=float(bootstrap_ci_level),
+                    )
+                )
         month_ds = xr.Dataset(month_vars)
         month_ds = xr.merge([month_ds, threshold_ds])
         month_ds["n_forecasts"] = n_forecasts = len(group)
@@ -1036,6 +1323,11 @@ def compute_esp_metrics(
     if score_volume:
         metrics.attrs["volume_definition"] = VOLUME_DEFINITION
         metrics.attrs["volume_skill_reference"] = VOLUME_SKILL_REFERENCE
+    metrics.attrs["category_quantiles"] = ",".join(f"{q:.6g}" for q in category_quantiles)
+    metrics.attrs["rps_categories"] = (
+        "quantiles of the observational climatology (verification year excluded "
+        "when exclude_verification_year)"
+    )
     metrics.attrs["bootstrap_iterations"] = int(bootstrap_iterations)
     metrics.attrs["bootstrap_block_size"] = int(bootstrap_block_size)
     metrics.attrs["bootstrap_circular"] = str(bool(bootstrap_circular))
@@ -1118,6 +1410,28 @@ def esp_metrics_to_dict(metrics: xr.Dataset) -> dict[str, Any]:
         _put_interval(entry, row, "crpss")
         _put_interval(entry, row, "crps_mean")
         _put_interval(entry, row, "crpss_mean")
+        if "rps_mean" in row:
+            entry["rps_mean"] = _json_safe(np.asarray(row["rps_mean"].values).item())
+            entry["rpss_mean"] = _json_safe(np.asarray(row["rpss_mean"].values).item())
+            entry["rpss_by_lead"] = _json_safe(np.atleast_1d(row["rpss"].values))
+            entry["roc_auc"] = {
+                str(period): _json_safe(np.asarray(row["roc_auc"].sel(return_period=period).values).item())
+                for period in periods
+            }
+            _put_interval(entry, row, "rpss_mean")
+        for prefix in CATEGORICAL_PREDICTANDS:
+            if f"{prefix}_rps" not in row:
+                continue
+            entry[f"{prefix}_rpss_mean"] = _json_safe(
+                np.asarray(row[f"{prefix}_rpss_mean"].values).item()
+            )
+            entry[f"{prefix}_rps"] = _scores_by_init(row, f"{prefix}_rps")
+            entry[f"{prefix}_rps_ref"] = _scores_by_init(row, f"{prefix}_rps_ref")
+            entry[f"{prefix}_roc_auc"] = {
+                str(event): _json_safe(float(row[f"{prefix}_roc_auc"].sel(category=event)))
+                for event in CATEGORY_EVENTS
+            }
+            _put_interval(entry, row, f"{prefix}_rpss_mean")
         if "peak_crps" in row:
             entry["peak_crps_mean"] = _json_safe(
                 np.asarray(row["peak_crps_mean"].values).item()
@@ -1192,6 +1506,7 @@ def evaluate_esp_run(
     bootstrap_circular: bool = True,
     bootstrap_ci_level: float = DEFAULT_BOOTSTRAP_CI_LEVEL,
     bootstrap_seed: int | None = DEFAULT_BOOTSTRAP_SEED,
+    category_quantiles: Sequence[float] = DEFAULT_CATEGORY_QUANTILES,
     resample: str | None = DEFAULT_RESAMPLE,
     variable: str = "IRFroutedRunoff",
     seg: int = 0,
@@ -1236,6 +1551,7 @@ def evaluate_esp_run(
         "bootstrap_circular": bootstrap_circular,
         "bootstrap_ci_level": bootstrap_ci_level,
         "bootstrap_seed": bootstrap_seed,
+        "category_quantiles": list(category_quantiles),
         "resample": resample,
         "variable": variable,
         "seg": seg,
@@ -1276,6 +1592,7 @@ def evaluate_esp_run(
         bootstrap_circular=bootstrap_circular,
         bootstrap_ci_level=bootstrap_ci_level,
         bootstrap_seed=bootstrap_seed,
+        category_quantiles=category_quantiles,
     )
     metrics_dict = write_esp_evaluation_products(metrics, eval_dir)
 
@@ -1376,6 +1693,8 @@ def _load_esp_eval_config(config_path: str | Path) -> dict[str, Any]:
             if raw.get("bootstrap_seed", DEFAULT_BOOTSTRAP_SEED) is None
             else int(raw.get("bootstrap_seed", DEFAULT_BOOTSTRAP_SEED))
         ),
+        # Same key and validation as `evaluation.category_quantiles` in run configs.
+        "category_quantiles": list(_load_category_quantiles(raw.get("category_quantiles"))),
         "_raw": raw,
         "_config_path": str(Path(config_path).resolve()),
     }
@@ -1403,6 +1722,7 @@ def evaluate_esp_streamflow(config_path: str | Path) -> Path:
         bootstrap_circular=cfg["bootstrap_circular"],
         bootstrap_ci_level=cfg["bootstrap_ci_level"],
         bootstrap_seed=cfg["bootstrap_seed"],
+        category_quantiles=cfg["category_quantiles"],
         resample=cfg["resample"],
         variable=cfg["variable"],
         seg=cfg["seg"],

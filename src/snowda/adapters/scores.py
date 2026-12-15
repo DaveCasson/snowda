@@ -517,3 +517,23 @@ def rank_histogram(
         reduce_dims=reduce_dims,
         preserve_dims=preserve_dims,
     )
+
+
+def roc_auc(probability: Sequence[float] | np.ndarray, observed: Sequence[float] | np.ndarray) -> float:
+    """Area under the ROC curve of one series of event probabilities.
+
+    Pairs with a missing probability or outcome are dropped. NaN when the
+    event never or always happened, where the ROC is undefined. 0.5 is no
+    discrimination and 1 is perfect.
+    """
+    p = np.asarray(probability, dtype=float).ravel()
+    o = np.asarray(observed, dtype=float).ravel()
+    valid = np.isfinite(p) & np.isfinite(o)
+    if not valid.any() or np.all(o[valid] == o[valid][0]):
+        return float("nan")
+    diagram = roc_diagram(
+        xr.DataArray(p[valid], dims=("sample",)),
+        xr.DataArray(o[valid], dims=("sample",)),
+        reduce_dims="sample",
+    )
+    return float(diagram["AUC"])

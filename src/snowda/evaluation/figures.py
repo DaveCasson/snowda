@@ -19,6 +19,7 @@ from matplotlib.ticker import MaxNLocator
 from snowda.core.bias_correction import DoyBiasFactors, day_of_year_365
 from snowda.core.particle_filter import weighted_quantile_rows
 from snowda.evaluation.historic import (
+    ESTIMATE_CLIMATOLOGY,
     ESTIMATE_DETERMINISTIC,
     ESTIMATE_ENSEMBLE,
     ESTIMATE_WEIGHTED,
@@ -28,6 +29,7 @@ from snowda.evaluation.historic import (
 from snowda.io.da_traces import DaTraceSet
 from snowda.io.esp_streamflow import ENSEMBLE_DIM, EspPairedForecast, member_weights
 from snowda.utils.logging import get_logger
+from snowda.viz.esp_streamflow import plot_roc_diagram
 from snowda.viz.summa_da import _forecast_colors, plot_da_traces
 
 log = get_logger(__name__)
@@ -40,6 +42,7 @@ _ESTIMATE_COLORS = {
     ESTIMATE_DETERMINISTIC: "0.25",
     ESTIMATE_ENSEMBLE: _ENSEMBLE_COLOR,
     ESTIMATE_WEIGHTED: _WEIGHTED_COLOR,
+    ESTIMATE_CLIMATOLOGY: "0.75",
 }
 
 
@@ -133,7 +136,11 @@ def plot_water_year(
 
     heading = title or f"Water year {water_year}"
     if scores is not None and not scores.empty:
-        rows = scores[(scores["water_year"] == water_year) & (scores["window"] == WINDOW_SEASON)]
+        rows = scores[
+            (scores["water_year"] == water_year)
+            & (scores["window"] == WINDOW_SEASON)
+            & (scores["estimate"] != ESTIMATE_CLIMATOLOGY)
+        ]
         parts = [
             f"{row.estimate}: KGE {row.kge:.2f}, skill vs clim {row.mse_skill:+.2f}, "
             f"CRPS {row.crps:.1f}, "
@@ -386,6 +393,29 @@ def write_bias_correction_figures(
             title=f"{title} — water year {year}" if title else f"Water year {year}",
         )
         paths.append(_save(fig, out_dir / f"bc_wy_{year}.png"))
+    return paths
+
+
+def write_roc_figures(forecast, out_dir: Path) -> list[Path]:
+    """``roc_peak.png`` (return-period events) and ``roc_volume.png`` (outer categories).
+
+    ``forecast`` is a ``ForecastEvaluation``. A diagram with no finite point
+    (no event in any month) is skipped.
+    """
+    paths = []
+    for name, roc, panel_dim in (
+        ("roc_peak.png", forecast.roc_peak, "return_period"),
+        ("roc_volume.png", forecast.roc_volume, "category"),
+    ):
+        if roc is None or not np.isfinite(roc["POD"].values).any():
+            continue
+        n_panels = int(roc.sizes.get(panel_dim, 1))
+        ncols = 1 if n_panels <= 1 else 2
+        nrows = int(np.ceil(n_panels / ncols))
+        fig = Figure(figsize=(5.0 * ncols, 4.4 * nrows))
+        FigureCanvasAgg(fig)
+        fig.subplots(nrows, ncols, squeeze=False)
+        paths.append(_save(plot_roc_diagram(roc, fig=fig), out_dir / name))
     return paths
 
 

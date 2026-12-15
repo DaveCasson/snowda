@@ -5,12 +5,16 @@ Layout written::
     evaluation/
       evaluation.json                    what was scored, with which settings
       historic/scores_by_water_year.csv  one row per water year, window, estimate
+                                         (``climatology`` is one of the estimates)
       historic/summary.json              pooled scores per estimate and window
       historic/series.nc                 daily obs, means, quantile bands, weights
       historic/figures/wy_<year>.png     one figure per water year
       forecast/scores_by_issue.csv       one row per forecast issue date
+      forecast/climatology_by_issue.csv  the same, for observed climatology
       forecast/summary.json              scores per issue month
       forecast/metrics.nc, metrics.json  lead-time, threshold and rank scores
+      forecast/roc_peak.nc               ROC curves, peak return-period events
+      forecast/roc_volume.nc             ROC curves, below/above-normal volume
       forecast/series.nc                 per-issue forecast mean and quantiles
       forecast_bc/...                    the same, for bias-corrected traces
       forecast_bc/bc_factors.nc          leave-one-out day-of-year factors
@@ -157,21 +161,43 @@ def _evaluate_forecast(
 ) -> tuple[ForecastEvaluation, list[str]]:
     result = evaluate_forecasts(run_dir, cfg.evaluation, out_dir)
     _write_forecast_products(result, out_dir)
+    roc = _write_forecast_products(result, out_dir)
     return result, [
         "forecast/scores_by_issue.csv",
         "forecast/summary.json",
         "forecast/series.nc",
         "forecast/metrics.nc",
         "forecast/metrics.json",
-    ]
+    ] + [f"forecast/{name}" for name in roc]
 
 
-def _write_forecast_products(result: ForecastEvaluation, out_dir: Path) -> None:
+def _write_forecast_products(result: ForecastEvaluation, out_dir: Path) -> list[str]:
+    """Write the per-issue table, summary, series and ROC curves; return ROC file names."""
     result.by_issue.to_csv(out_dir / "scores_by_issue.csv", index=False)
+    if result.climatology_by_issue is not None:
+        result.climatology_by_issue.to_csv(out_dir / "climatology_by_issue.csv", index=False)
     _write_json(out_dir / "summary.json", result.summary)
     forecast_series(result.forecasts, lead_scores=result.lead_scores).to_netcdf(
         out_dir / "series.nc", engine="scipy"
     )
+    written = ["climatology_by_issue.csv"] if result.climatology_by_issue is not None else []
+    for name, roc in (("roc_peak.nc", result.roc_peak), ("roc_volume.nc", result.roc_volume)):
+        if roc is None:
+            continue
+        roc = roc.copy()
+        if "init_month" in roc.coords:
+            roc = roc.assign_coords(init_month=roc["init_month"].astype(str))
+        if "category" in roc.coords:
+            roc = roc.assign_coords(category=roc["category"].astype(str))
+        # The last decision threshold is +inf (the curve's origin); keep it finite on disk.
+        roc = roc.assign_coords(
+            probability_threshold=np.nan_to_num(
+                roc["probability_threshold"].values, posinf=np.finfo(float).max
+            )
+        )
+        roc.to_netcdf(out_dir / name, engine="scipy")
+        written.append(name)
+    return written
 
 
 def _finished(run: Path, current: Optional[Path]) -> bool:
@@ -260,7 +286,7 @@ def _evaluate_forecast_bc(
             float(factors.factors.to_numpy().max()),
         ],
     }
-    _write_forecast_products(result, out_dir)
+    roc = _write_forecast_products(result, out_dir)
     bias_factors_dataset(factors, units, str(reference)).to_netcdf(
         out_dir / "bc_factors.nc", engine="scipy"
     )
@@ -276,7 +302,7 @@ def _evaluate_forecast_bc(
         "forecast_bc/metrics.nc",
         "forecast_bc/metrics.json",
         "forecast_bc/bc_factors.nc",
-    ]
+    ] + [f"forecast_bc/{name}" for name in roc]
 
 
 def _load_swe(run_dir: Path, cfg: PysummadaConfig):
@@ -352,6 +378,7 @@ def _write_figures(
                 out_dir / "forecast" / "figures" / "volume_scores.png",
             )
         )
+        written.extend(figures.write_roc_figures(forecast, out_dir / "forecast" / "figures"))
     if forecast is not None and forecast_bc is not None:
         corrected, factors = forecast_bc
         figure_dir = out_dir / "forecast_bc" / "figures"
@@ -368,6 +395,7 @@ def _write_figures(
                     figure_dir / "raw_vs_bc_scores.png",
                 )
             )
+        written.extend(figures.write_roc_figures(corrected, figure_dir))
         written.extend(
             figures.write_bias_correction_figures(
                 forecast.forecasts,

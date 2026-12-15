@@ -368,13 +368,16 @@ def plot_roc_diagram(
 ) -> Figure:
     """ROC diagram of hit rate versus false-alarm rate.
 
-    One panel per return period and one curve per initiation month. The legend
-    shows the area under the curve.
+    One panel per return period (or per ``category``, such as below and above
+    normal) and one curve per initiation month. The legend shows the area
+    under the curve.
     """
     required = ("POD", "POFD")
     missing = [name for name in required if name not in diagram]
     if missing:
         raise KeyError(f"ROC diagram is missing {missing}.")
+    if "category" in diagram.dims:
+        return _plot_category_roc(diagram, fig=fig)
     periods = _diagram_periods(diagram)
     months = _diagram_months(diagram)
     ncols = 1 if len(periods) <= 1 else 2
@@ -428,6 +431,18 @@ def plot_roc_diagram(
     for ax in axes.ravel()[len(periods) :]:
         ax.axis("off")
     fig.tight_layout()
+    return fig
+
+
+def _plot_category_roc(diagram: xr.Dataset, *, fig: Figure | None = None) -> Figure:
+    """ROC diagram with one panel per category: each category is renamed a panel."""
+    categories = [str(c) for c in np.atleast_1d(diagram["category"].values)]
+    panels = diagram.assign_coords(category=np.arange(len(categories), dtype=float)).rename(
+        {"category": "return_period"}
+    )
+    fig = plot_roc_diagram(panels, fig=fig)
+    for ax, category in zip(fig.axes, categories):
+        ax.set_title(category.replace("_", " ").capitalize())
     return fig
 
 

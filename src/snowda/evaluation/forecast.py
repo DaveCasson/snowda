@@ -23,6 +23,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
+from snowda.adapters.scores import roc_auc, roc_diagram
 from snowda.config.pysummada import StreamflowEvaluationConfig
 from snowda.core.bias_correction import (
     DOY_RATIO_LOO,
@@ -31,11 +32,18 @@ from snowda.core.bias_correction import (
     loo_doy_ratio_factors,
 )
 from snowda.core.particle_filter import weighted_quantile_rows
-from snowda.evaluation.ensemble_scores import pit_histogram, weighted_pit
+from snowda.evaluation.ensemble_scores import (
+    ABOVE_NORMAL,
+    BELOW_NORMAL,
+    DEFAULT_CATEGORY_QUANTILES,
+    pit_histogram,
+    weighted_pit,
+)
 from snowda.evaluation.historic import water_year_of
 from snowda.evaluation.loaders import empirical_return_period_thresholds
 from snowda.evaluation.weights import effective_weights
 from snowda.io.esp_streamflow import (
+    CLIMO_MEMBER_DIM,
     DEFAULT_RETURN_PERIODS,
     ENSEMBLE_DIM,
     EspPairedForecast,
@@ -43,6 +51,7 @@ from snowda.io.esp_streamflow import (
     group_forecasts_by_init_month,
     load_esp_forecasts,
     member_weights,
+    observational_climatology_ensemble,
     peak_over_horizon,
     read_return_period_thresholds,
     select_return_period_thresholds,
@@ -53,7 +62,9 @@ from snowda.workflows.evaluate_esp_streamflow import (
     _score_crps_group,
     _score_peak_group,
     _score_volume_group,
+    CATEGORICAL_PREDICTANDS,
     compute_esp_metrics,
+    issue_rps_scores,
     ratio_of_means_skill,
     write_esp_evaluation_products,
 )
@@ -92,6 +103,12 @@ class ForecastEvaluation:
     lead_scores: xr.Dataset
     obs: xr.DataArray
     thresholds: xr.DataArray
+    # ROC curves: peak return-period events (init_month, return_period, ...)
+    # and the outer volume categories (init_month, category, ...).
+    roc_peak: xr.Dataset | None = None
+    roc_volume: xr.Dataset | None = None
+    # The observed climatology scored as a forecast on the same issues.
+    climatology_by_issue: pd.DataFrame | None = None
 
 
 def forecast_options(evaluation: StreamflowEvaluationConfig) -> dict[str, Any]:
@@ -204,6 +221,9 @@ def forecast_series(
         if "crps_ref" in aligned:
             dataset["crps_ref"] = aligned["crps_ref"].transpose("init_time", "lead")
         dataset["crpss"] = aligned["crpss"].transpose("init_time", "lead")
+        for name in ("rps", "rps_ref"):
+            if name in aligned:
+                dataset[name] = aligned[name].transpose("init_time", "lead")
     return dataset
 
 
@@ -297,6 +317,7 @@ def scores_by_issue(
     crps_method: str,
     water_year_start_month: int,
     thresholds: xr.DataArray | None = None,
+    category_quantiles: Sequence[float] = DEFAULT_CATEGORY_QUANTILES,
 ) -> tuple[pd.DataFrame, xr.Dataset]:
     """One row per forecast issue date, and CRPS / CRPSS per issue and lead.
 
@@ -314,11 +335,21 @@ def scores_by_issue(
     probability that the peak over the horizon exceeds the threshold;
     ``obs_exceed_{T}y``, whether it did; and ``p_climatology_{T}y``, the
     fraction of other years whose observed peak in the same window did.
+
+    Ranked probability scores use categories bounded by ``category_quantiles``
+    (terciles by default) of the same climatologies as the CRPS skill:
+    ``rps_mean`` / ``rps_ref_mean`` over the ``n_lead_rps`` daily leads where
+    both exist, ``volume_rps`` / ``volume_rps_ref`` and ``peak_rps`` /
+    ``peak_rps_ref``. ``{volume,peak}_p_{below,above}_normal`` and
+    ``{volume,peak}_obs_{below,above}_normal`` are the probability and outcome
+    of the lowest and highest category, from which the ROC is drawn.
     """
     rows: list[dict[str, Any]] = []
     lead_crps: list[xr.DataArray] = []
     lead_ref: list[xr.DataArray] = []
     lead_crpss: list[xr.DataArray] = []
+    lead_rps: list[xr.DataArray] = []
+    lead_rps_ref: list[xr.DataArray] = []
     for init_month, group in group_forecasts_by_init_month(forecasts).items():
         kwargs = {
             "exclude_verification_year": exclude_verification_year,
@@ -343,8 +374,14 @@ def scores_by_issue(
                 forecast, fcst_peak, obs_peak, weights, obs, thresholds,
                 exclude_verification_year=exclude_verification_year,
             )
+            categorical, rps_by_lead, rps_ref_by_lead = issue_rps_scores(
+                forecast, obs, weights, category_quantiles,
+                exclude_verification_year=exclude_verification_year,
+            )
+            lead_rps.append(rps_by_lead)
+            lead_rps_ref.append(rps_ref_by_lead)
             rows.append(
-                events | {
+                events | categorical | {
                     "init_time": init,
                     "init_month": init_month,
                     "water_year": int(
@@ -399,11 +436,48 @@ def scores_by_issue(
             "crps": xr.concat(lead_crps, dim="init_time", join="outer"),
             "crps_ref": xr.concat(lead_ref, dim="init_time", join="outer"),
             "crpss": xr.concat(lead_crpss, dim="init_time", join="outer"),
+            "rps": xr.concat(lead_rps, dim="init_time", join="outer"),
+            "rps_ref": xr.concat(lead_rps_ref, dim="init_time", join="outer"),
         }
     ).sortby("init_time")
     if not table.empty:
         table = table.sort_values(["init_month", "init_time"]).reset_index(drop=True)
     return table, lead_scores
+
+
+def climatology_forecasts(
+    forecasts: Sequence[EspPairedForecast],
+    obs: xr.DataArray,
+    *,
+    exclude_verification_year: bool,
+) -> list[EspPairedForecast]:
+    """The observational climatology issued as an ESP forecast on each issue date.
+
+    Each member is the observed flow on the forecast's valid days in another
+    year (the verification year left out), exactly the reference ensemble of
+    the CRPS skill. Scoring these with ``scores_by_issue`` gives climatology a
+    value for every per-issue score, so runs can be compared with it as with
+    another run.
+    """
+    out = []
+    for forecast in forecasts:
+        exclude = (
+            [int(pd.Timestamp(forecast.init_time).year)] if exclude_verification_year else []
+        )
+        climo = observational_climatology_ensemble(
+            obs, forecast.valid_time, exclude_years=exclude
+        ).rename({CLIMO_MEMBER_DIM: ENSEMBLE_DIM})
+        climo = climo.assign_coords(
+            {ENSEMBLE_DIM: [str(year) for year in climo[ENSEMBLE_DIM].values]}
+        ).assign_coords(valid_time=forecast.valid_time)
+        dims = [dim for dim in forecast.fcst.dims if dim in climo.dims]
+        climo = climo.transpose(*dims, ...)
+        climo.attrs = {
+            **forecast.fcst.attrs,
+            "long_name": "observational streamflow climatology issued as a forecast",
+        }
+        out.append(dataclasses.replace(forecast, fcst=climo, source_files=()))
+    return out
 
 
 def ratio_of_means(
@@ -429,11 +503,68 @@ def ratio_of_means(
     return mean, mean_ref, skill
 
 
+def _peak_event_roc(rows: pd.DataFrame) -> dict[str, float]:
+    """ROC area of the weighted peak-exceedance probabilities, per return period."""
+    out: dict[str, float] = {}
+    for column in [c for c in rows.columns if c.startswith("p_exceed_")]:
+        tag = column[len("p_exceed_"):]
+        out[f"roc_auc_{tag}"] = roc_auc(rows[column], rows[f"obs_exceed_{tag}"])
+    return out
+
+
+def peak_event_roc(metrics: xr.Dataset) -> xr.Dataset | None:
+    """ROC curves of the peak return-period events, per issue month.
+
+    Uses ``event_probability`` (member-weighted) and ``event_observed`` from
+    ``compute_esp_metrics``. Dims ``(init_month, return_period,
+    probability_threshold)``; ``AUC`` is NaN where the event never occurred.
+    """
+    if "event_probability" not in metrics or "event_observed" not in metrics:
+        return None
+    roc = roc_diagram(
+        metrics["event_probability"], metrics["event_observed"], reduce_dims="init_time"
+    )
+    roc.attrs["event"] = "peak over the forecast horizon exceeds the return-period threshold"
+    return roc
+
+
+def volume_category_roc(by_issue: pd.DataFrame, prefix: str = "volume") -> xr.Dataset | None:
+    """ROC curves of the lowest and highest category of ``prefix``, per issue month.
+
+    Dims ``(init_month, category, probability_threshold)``. With the default
+    terciles the categories are below and above normal.
+    """
+    events = (BELOW_NORMAL, ABOVE_NORMAL)
+    columns = [f"{prefix}_{kind}_{event}" for event in events for kind in ("p", "obs")]
+    if by_issue.empty or any(column not in by_issue for column in columns):
+        return None
+    months = []
+    for init_month, rows in by_issue.groupby("init_month"):
+        init = pd.DatetimeIndex(rows["init_time"])
+        probability = xr.DataArray(
+            np.stack([rows[f"{prefix}_p_{e}"].to_numpy(float) for e in events]),
+            dims=("category", "init_time"),
+            coords={"category": list(events), "init_time": init},
+        )
+        observed = xr.DataArray(
+            np.stack([rows[f"{prefix}_obs_{e}"].to_numpy(float) for e in events]),
+            dims=("category", "init_time"),
+            coords={"category": list(events), "init_time": init},
+        )
+        roc = roc_diagram(probability, observed, reduce_dims="init_time")
+        months.append(roc.expand_dims(init_month=[str(init_month)]))
+    roc = xr.concat(months, dim="init_month", join="outer")
+    roc.attrs["event"] = f"{prefix} over the forecast horizon in the outer climatological category"
+    return roc
+
+
 def summarise_by_issue_month(by_issue: pd.DataFrame) -> dict[str, Any]:
     """Mean scores and volume-forecast statistics for each issue month.
 
     Skill scores are ratios of means over the month's issues (``ratio_of_means``),
-    not means of per-issue skill.
+    not means of per-issue skill. ``rpss_mean`` and ``{volume,peak}_rpss_mean``
+    are the ranked probability skill against climatology; ``roc_auc_*`` are
+    ROC areas of the outer categories and of the peak return-period events.
     """
     out: dict[str, Any] = {}
     for init_month, rows in by_issue.groupby("init_month"):
@@ -459,6 +590,23 @@ def summarise_by_issue_month(by_issue: pd.DataFrame) -> dict[str, Any]:
         peak_crps, peak_crps_ref, peak_crpss = ratio_of_means(
             rows, "peak_crps", "peak_crps_ref"
         )
+        rps_mean, rps_ref_mean, rpss_mean = ratio_of_means(
+            rows, "rps_mean", "rps_ref_mean", "n_lead_rps"
+        )
+        categorical: dict[str, float] = {
+            "rps_mean": rps_mean,
+            "rps_ref_mean": rps_ref_mean,
+            "rpss_mean": rpss_mean,
+        }
+        for prefix in CATEGORICAL_PREDICTANDS:
+            rps, rps_ref, rpss = ratio_of_means(rows, f"{prefix}_rps", f"{prefix}_rps_ref")
+            categorical[f"{prefix}_rps_mean"] = rps
+            categorical[f"{prefix}_rps_ref_mean"] = rps_ref
+            categorical[f"{prefix}_rpss_mean"] = rpss
+            for event in (BELOW_NORMAL, ABOVE_NORMAL):
+                p_col, o_col = f"{prefix}_p_{event}", f"{prefix}_obs_{event}"
+                if p_col in rows and o_col in rows:
+                    categorical[f"{prefix}_roc_auc_{event}"] = roc_auc(rows[p_col], rows[o_col])
         out[str(init_month)] = {
             "n_forecasts": int(len(rows)),
             "crps_mean": crps_mean,
@@ -474,7 +622,7 @@ def summarise_by_issue_month(by_issue: pd.DataFrame) -> dict[str, Any]:
             "peak_crps_mean": peak_crps,
             "peak_crps_ref_mean": peak_crps_ref,
             "peak_crpss_mean": peak_crpss,
-        } | _brier_skill(rows)
+        } | categorical | _brier_skill(rows) | _peak_event_roc(rows)
     return out
 
 
@@ -619,7 +767,10 @@ def score_forecasts(
             "No `evaluation.thresholds_csv`; using empirical return-period "
             "thresholds from the observed annual maxima."
         )
-    metrics = compute_esp_metrics(forecasts, obs, thresholds, **options)
+    metrics = compute_esp_metrics(
+        forecasts, obs, thresholds, **options,
+        category_quantiles=evaluation.category_quantiles,
+    )
     metrics.attrs["thresholds_source"] = str(thresholds.attrs.get("source", ""))
     write_esp_evaluation_products(metrics, out_dir)
     by_issue, lead_scores = scores_by_issue(
@@ -629,6 +780,20 @@ def score_forecasts(
         crps_method=str(options["crps_method"]),
         water_year_start_month=evaluation.water_year_start_month,
         thresholds=select_return_period_thresholds(thresholds, options["return_periods"]),
+        category_quantiles=evaluation.category_quantiles,
+    )
+    climatology, _ = scores_by_issue(
+        climatology_forecasts(
+            forecasts,
+            obs,
+            exclude_verification_year=bool(options["exclude_verification_year"]),
+        ),
+        obs,
+        exclude_verification_year=bool(options["exclude_verification_year"]),
+        crps_method=str(options["crps_method"]),
+        water_year_start_month=evaluation.water_year_start_month,
+        thresholds=select_return_period_thresholds(thresholds, options["return_periods"]),
+        category_quantiles=evaluation.category_quantiles,
     )
     summary = {
         "n_forecasts": int(len(by_issue)),
@@ -639,7 +804,19 @@ def score_forecasts(
         "skill_aggregation": "ratio_of_means",
         "thresholds_source": metrics.attrs["thresholds_source"],
         "by_issue_month": summarise_by_issue_month(by_issue),
+        # The same scores for the observational climatology issued as a forecast.
+        "climatology_by_issue_month": summarise_by_issue_month(climatology),
         "pit_histogram_by_issue_month": weighted_pit_by_month(forecasts),
+        "category_quantiles": list(evaluation.category_quantiles),
+        "rps": (
+            "ranked probability score over categories bounded by category_quantiles "
+            "of the observational climatology (same day for daily flow, same window "
+            "for volume and peak); rpss is a ratio of means against that climatology"
+        ),
+        "roc": (
+            "roc_auc_<T>y: ROC area of the weighted peak-exceedance probability; "
+            "<volume|peak>_roc_auc_<below|above>_normal: ROC area of the outer categories"
+        ),
         "event_scores": (
             "bss_weighted_<T>y: Brier skill of the likelihood-weighted probability that "
             "the peak over the horizon exceeds the T-year threshold, against the "
@@ -654,4 +831,7 @@ def score_forecasts(
         lead_scores=lead_scores,
         obs=obs,
         thresholds=thresholds,
+        roc_peak=peak_event_roc(metrics),
+        roc_volume=volume_category_roc(by_issue),
+        climatology_by_issue=climatology,
     )

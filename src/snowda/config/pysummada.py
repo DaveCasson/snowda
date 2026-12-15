@@ -70,6 +70,10 @@ class StreamflowEvaluationConfig:
     figures_swe: bool = True
     # Write daily ensemble SWE to evaluation/swe/series.nc for every ensemble run.
     swe: bool = True
+    # Climatological quantiles that split flow into categories for the ranked
+    # probability score and the ROC events (the outer categories). The default
+    # terciles give below-, near- and above-normal.
+    category_quantiles: tuple[float, ...] = (1.0 / 3.0, 2.0 / 3.0)
     # Keyword overrides for ``compute_esp_metrics`` (see FORECAST_EVALUATION_KEYS).
     forecast: Mapping[str, Any] = field(default_factory=dict)
     # Optional post-processing of ESP traces; corrected forecasts are scored
@@ -1081,6 +1085,21 @@ def _load_bias_correction_config(
     )
 
 
+def _load_category_quantiles(raw: Any) -> tuple[float, ...]:
+    if raw is None:
+        return StreamflowEvaluationConfig.__dataclass_fields__["category_quantiles"].default
+    if not isinstance(raw, (list, tuple)) or not raw:
+        raise ValueError("`evaluation.category_quantiles` must be a list such as [0.333, 0.667].")
+    values = tuple(float(q) for q in raw)
+    if not all(0.0 < q < 1.0 for q in values) or any(
+        b <= a for a, b in zip(values, values[1:])
+    ):
+        raise ValueError(
+            "`evaluation.category_quantiles` must be strictly increasing and inside (0, 1)."
+        )
+    return values
+
+
 def _load_evaluation_config(
     cfg: Dict[str, Any], base_dir: Path | None
 ) -> Optional[StreamflowEvaluationConfig]:
@@ -1123,7 +1142,9 @@ def _load_evaluation_config(
             f"Allowed: {', '.join(sorted(FORECAST_EVALUATION_KEYS))}."
         )
     bias_correction = _load_bias_correction_config(raw.get("bias_correction"), base_dir)
+    category_quantiles = _load_category_quantiles(raw.get("category_quantiles"))
     return StreamflowEvaluationConfig(
+        category_quantiles=category_quantiles,
         bias_correction=bias_correction,
         thresholds_csv=(
             _normalize_path(str(thresholds_csv), base_dir, allow_relative=False)

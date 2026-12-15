@@ -18,10 +18,17 @@ from snowda.config.run_modes import (
 )
 from snowda.core.particle_filter import weighted_ensemble_summary
 from snowda.evaluation import evaluate_run, evaluate_run_safely
+from snowda.adapters.scores import roc_auc
 from snowda.evaluation.ensemble_scores import (
+    category_edges,
+    observed_cumulative,
+    outer_category_events,
     pit_histogram,
+    ranked_probability_score,
     weighted_crps,
+    weighted_cumulative_probabilities,
     weighted_pit,
+    weighted_rps,
 )
 from snowda.evaluation.historic import (
     climatology_reference,
@@ -177,6 +184,61 @@ def test_climatology_reference_leaves_out_the_verifying_year():
     assert sorted(row[np.isfinite(row)]) == [2000.0, 2001.0, 2003.0, 2004.0]
 
 
+# ---- ranked probability score and ROC ----------------------------------------
+
+
+def test_rps_matches_hand_computed_tercile_values():
+    edges = np.array([[10.0, 20.0]])
+    # Members fall below, near, near and above normal; obs is above normal.
+    values = np.array([[5.0, 15.0, 15.0, 25.0]])
+    weights = effective_weights(values, None)
+    cdf = weighted_cumulative_probabilities(values, weights, edges)
+    np.testing.assert_allclose(cdf, [[0.25, 0.75]])
+    rps = weighted_rps(values, weights, np.array([30.0]), edges)
+    np.testing.assert_allclose(rps, [0.25**2 + 0.75**2])
+    # A climatology issuing 1/3 per category: 5/9 for an outer, 2/9 for the middle.
+    flat = np.array([[1 / 3, 2 / 3]] * 3)
+    obs_cdf = observed_cumulative(np.array([5.0, 15.0, 25.0]), np.repeat(edges, 3, axis=0))
+    np.testing.assert_allclose(
+        ranked_probability_score(flat, obs_cdf), [5 / 9, 2 / 9, 5 / 9]
+    )
+
+
+def test_rps_is_zero_for_a_perfect_forecast_and_uses_weights():
+    edges = np.array([[10.0, 20.0]])
+    values = np.array([[5.0, 25.0]])
+    assert weighted_rps(values, np.array([[1.0, 0.0]]), np.array([1.0]), edges)[0] == 0.0
+    assert weighted_rps(values, np.array([[0.0, 1.0]]), np.array([1.0]), edges)[0] == 2.0
+    # One member is a deterministic categorical forecast.
+    single = np.array([[15.0]])
+    assert weighted_rps(single, effective_weights(single, None), np.array([12.0]), edges)[0] == 0.0
+
+
+def test_category_edges_need_one_reference_member_per_category():
+    reference = np.array([[1.0, 2.0, 3.0, np.nan], [1.0, np.nan, np.nan, np.nan]])
+    edges = category_edges(reference, (1 / 3, 2 / 3))
+    np.testing.assert_allclose(edges[0], np.nanquantile(reference[0], [1 / 3, 2 / 3]))
+    assert np.isnan(edges[1]).all()
+    rps = weighted_rps(
+        np.ones((2, 1)), np.ones((2, 1)), np.array([2.0, 2.0]), edges
+    )
+    assert np.isfinite(rps[0]) and np.isnan(rps[1])
+
+
+def test_outer_category_events_and_roc_auc():
+    cdf = np.array([[0.9, 1.0], [0.1, 0.2], [0.5, 0.9], [0.0, 0.1]])
+    obs_cdf = observed_cumulative(np.array([1.0, 30.0, 1.0, 30.0]), np.full((4, 2), [10.0, 20.0]))
+    events = outer_category_events(cdf, obs_cdf)
+    probability, observed = events["below_normal"]
+    np.testing.assert_allclose(probability, [0.9, 0.1, 0.5, 0.0])
+    np.testing.assert_allclose(observed, [1, 0, 1, 0])
+    assert roc_auc(probability, observed) == pytest.approx(1.0)
+    probability, observed = events["above_normal"]
+    np.testing.assert_allclose(probability, [0.0, 0.8, 0.1, 0.9])
+    assert roc_auc(probability, observed) == pytest.approx(1.0)
+    assert np.isnan(roc_auc([0.2, 0.4], [0, 0]))
+
+
 # ---- synthetic run directories ----------------------------------------------
 
 
@@ -312,7 +374,15 @@ def test_deterministic_run_scores_perfectly_and_drops_partial_years(tmp_path: Pa
     assert record["run_mode"] == "deterministic"
     assert record["primary_estimate"] == "deterministic"
     table = pd.read_csv(run_dir / "evaluation" / "historic" / "scores_by_water_year.csv")
-    assert set(table["estimate"]) == {"deterministic"}
+    assert set(table["estimate"]) == {"deterministic", "climatology"}
+    # Climatology is scored on exactly the run's water years and windows.
+    climatology = table[table["estimate"] == "climatology"]
+    table = table[table["estimate"] == "deterministic"]
+    pd.testing.assert_frame_equal(
+        climatology[["water_year", "window", "n_days"]].reset_index(drop=True),
+        table[["water_year", "window", "n_days"]].reset_index(drop=True),
+    )
+    assert np.isfinite(climatology[["kge", "volume_crps", "peak_crps", "spread_skill"]]).all().all()
     full = table[table["window"] == "water_year"]
     # Water year 2001 starts in February here, so only its season is complete.
     assert sorted(full["water_year"]) == [2002, 2003, 2004]
@@ -346,6 +416,8 @@ def test_ensemble_crps_equals_mae_scale_and_is_unchanged_by_weights(tmp_path: Pa
 
     plain = pd.read_csv(open_loop / "evaluation" / "historic" / "scores_by_water_year.csv")
     weighted = pd.read_csv(sis / "evaluation" / "historic" / "scores_by_water_year.csv")
+    plain = plain[plain["estimate"] != "climatology"]
+    weighted = weighted[weighted["estimate"] != "climatology"]
     assert set(plain["estimate"]) == {"ensemble"}
     assert set(weighted["estimate"]) == {"ensemble", "weighted"}
     assert record["primary_estimate"] == "weighted"
@@ -434,6 +506,23 @@ def test_esp_run_writes_historic_and_forecast_scores(tmp_path: Path):
     assert month["n_forecasts"] == 4
     assert month["volume_correlation"] == pytest.approx(1.0)
     assert "empirical" in summary["thresholds_source"]
+    # Ranked probability and ROC scores, per issue and per issue month.
+    for column in ("rps_mean", "rps_ref_mean", "volume_rps", "volume_rpss", "peak_rps"):
+        assert by_issue[column].notna().all(), column
+    assert (by_issue["volume_rpss"] > 0).all()
+    assert month["rpss_mean"] > 0
+    assert month["volume_rpss_mean"] > 0
+    assert month["volume_roc_auc_above_normal"] == pytest.approx(1.0)
+    assert "roc_auc_2y" in month
+    assert summary["category_quantiles"] == pytest.approx([1 / 3, 2 / 3])
+    roc = xr.open_dataset(out / "forecast" / "roc_volume.nc")
+    assert set(roc["category"].values) == {"below_normal", "above_normal"}
+    assert {"POD", "POFD", "AUC"} <= set(roc.data_vars)
+    assert "rps" in xr.open_dataset(out / "forecast" / "series.nc")
+    historic = json.loads((out / "historic" / "summary.json").read_text())
+    season = historic["estimates"]["weighted"]["season"]
+    assert season["rpss"] > historic["estimates"]["ensemble"]["season"]["rpss"]
+    assert 0.5 < season["roc_auc_above_normal"] <= 1.0
     for name in (
         "evaluation.json",
         "historic/scores_by_water_year.csv",
@@ -443,6 +532,10 @@ def test_esp_run_writes_historic_and_forecast_scores(tmp_path: Path):
         "historic/figures/scores_by_water_year.png",
         "historic/figures/pit_histogram.png",
         "forecast/figures/volume_scores.png",
+        "forecast/roc_peak.nc",
+        "forecast/roc_volume.nc",
+        "forecast/figures/roc_peak.png",
+        "forecast/figures/roc_volume.png",
     ):
         assert (out / name).is_file(), name
     assert set(record["outputs"]) >= {"historic/figures/wy_2002.png", "da/updates.csv"}
@@ -677,6 +770,12 @@ def test_perfect_run_has_full_skill_over_climatology(tmp_path: Path):
     _provenance(run_dir, "deterministic")
     evaluate_run(run_dir, _config(tmp_path, _write_obs(tmp_path), evaluation={"figures": False}))
     table = pd.read_csv(run_dir / "evaluation" / "historic" / "scores_by_water_year.csv")
+    climatology = table[table["estimate"] == "climatology"]
+    table = table[table["estimate"] == "deterministic"]
+    # Climatology scored as an estimate has no skill over itself.
+    np.testing.assert_allclose(climatology["mse_skill"], 0.0, atol=1e-9)
+    np.testing.assert_allclose(climatology["crpss"], 0.0, atol=1e-9)
+    np.testing.assert_allclose(climatology["rpss"], 0.0, atol=1e-9)
     np.testing.assert_allclose(table["mse_skill"], 1.0)
     np.testing.assert_allclose(table["mae_skill"], 1.0)
     np.testing.assert_allclose(table["anomaly_correlation"], 1.0)
@@ -746,3 +845,17 @@ def test_issue_summary_skill_is_a_ratio_of_means():
     assert skill == pytest.approx(1.0 - 1.0 / 6.0)
     _, _, weighted = ratio_of_means(rows, "crps_mean", "crps_ref_mean", "n_lead_scored")
     assert weighted == pytest.approx(1.0 - (10 + 120) / (20 + 150))
+
+
+def test_category_quantiles_are_configurable_and_validated(tmp_path: Path):
+    obs_csv = _write_obs(tmp_path)
+    assert _config(tmp_path, obs_csv).evaluation.category_quantiles == pytest.approx(
+        (1 / 3, 2 / 3)
+    )
+    quintiles = _config(
+        tmp_path, obs_csv, evaluation={"category_quantiles": [0.2, 0.4, 0.6, 0.8]}
+    )
+    assert quintiles.evaluation.category_quantiles == (0.2, 0.4, 0.6, 0.8)
+    for bad in ([0.6, 0.3], [0.0, 0.5], [1.2], []):
+        with pytest.raises(ValueError, match="category_quantiles"):
+            _config(tmp_path, obs_csv, evaluation={"category_quantiles": bad})

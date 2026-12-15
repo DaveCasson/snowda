@@ -153,16 +153,19 @@ def test_historic_entries_and_paired_comparison(results: Path):
     runs = C.discover_runs(results)
     entries = C.historic_entries(runs)
     assert [(e.method, e.estimate) for e in entries] == [
-        (C.DETERMINISTIC, "deterministic"), (C.OPEN_LOOP, "ensemble"), (C.SIS, "weighted")
+        (C.CLIMATOLOGY, "climatology"),
+        (C.DETERMINISTIC, "deterministic"),
+        (C.OPEN_LOOP, "ensemble"),
+        (C.SIS, "weighted"),
     ]
     scores = C.historic_scores(entries)
-    paired = C.paired_table(scores, ["crps"], key="water_year")
+    paired = C.paired_table(scores, ["crps"], key="water_year", reference=C.OPEN_LOOP)
     sis = paired[(paired["method"] == C.SIS) & (paired["metric"] == "crps")].iloc[0]
     assert sis.n == 4 and sis.mean_improvement > 0
     assert not sis.significant  # four years are too few to call
     summary = C.historic_summary(entries)
     assert summary.loc[C.SIS, "crps"] < summary.loc[C.OPEN_LOOP, "crps"]
-    lines = C.key_findings(paired, None)
+    lines = C.key_findings(paired, None, reference=C.OPEN_LOOP)
     assert any("too few cases" in line for line in lines)
     assert not any(line.startswith("Deterministic") and "CRPS" in line for line in lines)
 
@@ -185,7 +188,7 @@ def test_forecast_tables(results: Path):
     summary = C.forecast_summary(runs)
     assert ("03-01", C.SIS) in summary.index
     assert "bss_weighted_2y" in summary.columns and "bss_unweighted_2y" in summary.columns
-    skill = C.lead_skill_against_reference(runs)
+    skill = C.lead_skill_against_reference(runs, C.OPEN_LOOP)
     assert set(skill["method"]) == {C.SIS}
     assert (skill["skill_vs_reference"] > 0).mean() > 0.5
     assert C.bias_corrected_forecast_runs(runs) == {}
@@ -239,6 +242,46 @@ def test_bias_corrected_scores_are_used_when_present(tmp_path: Path):
     assert march.loc[("03-01", "crps_mean"), "mean_improvement"] == pytest.approx(1.0)
     # April CRPS rises, so the correction is worse.
     assert march.loc[("04-01", "crps_mean"), "mean_improvement"] == pytest.approx(-2.0)
+
+
+def test_climatology_is_the_default_reference_for_every_score(results: Path):
+    runs = C.discover_runs(results)
+    entries = C.historic_entries(runs)
+    scores = C.historic_scores(entries)
+    climatology = scores[scores["method"] == C.CLIMATOLOGY]
+    assert len(climatology) == 4
+    # Every historic score has a climatology value, not only CRPS.
+    metrics = ["kge", "nse", "crps", "rps", "mse_skill", "volume_error_pct", "peak_crps",
+               "spread_skill", "coverage_80"]
+    assert climatology[metrics].notna().all().all()
+    paired = C.paired_table(scores, metrics, key="water_year")
+    assert set(paired["reference"]) == {C.CLIMATOLOGY}
+    assert {C.DETERMINISTIC, C.OPEN_LOOP, C.SIS} == set(paired["method"])
+    assert set(paired["metric"]) == set(metrics)
+    sis = paired[(paired["method"] == C.SIS) & (paired["metric"] == "crps")].iloc[0]
+    assert sis.mean_improvement > 0
+    summary = C.historic_summary(entries)
+    assert summary.loc[C.CLIMATOLOGY, "crpss"] == pytest.approx(0.0, abs=1e-9)
+    assert summary.loc[C.CLIMATOLOGY, "rpss"] == pytest.approx(0.0, abs=1e-9)
+
+    forecast_runs = C.forecast_runs(runs)
+    forecast = C.forecast_scores(forecast_runs)
+    climo = forecast[forecast["method"] == C.CLIMATOLOGY].set_index("init_time")
+    assert len(climo) == 4
+    # Climatology's scores are the reference scores each run was skill-scored against.
+    open_loop = forecast[forecast["method"] == C.OPEN_LOOP].set_index("init_time")
+    for score, reference in (("volume_crps", "volume_crps_ref"), ("crps_mean", "crps_ref_mean"),
+                             ("peak_crps", "peak_crps_ref"), ("volume_rps", "volume_rps_ref")):
+        np.testing.assert_allclose(climo[score], open_loop.loc[climo.index, reference], rtol=1e-9)
+    forecast_metrics = ["crps_mean", "volume_crps", "volume_error_pct", "peak_crps", "rps_mean"]
+    paired = C.paired_table(forecast, forecast_metrics, key="init_time", group="init_month")
+    assert set(paired["reference"]) == {C.CLIMATOLOGY}
+    assert set(paired["metric"]) == set(forecast_metrics)
+    summary = C.forecast_summary(forecast_runs)
+    assert summary.loc[("03-01", C.CLIMATOLOGY), "crpss_mean"] == pytest.approx(0.0, abs=1e-9)
+    # Against climatology, lead skill is each run's own CRPSS by lead block.
+    skill = C.lead_skill_against_reference(forecast_runs)
+    assert set(skill["method"]) == {C.OPEN_LOOP, C.SIS}
 
 
 # ---- figures ----------------------------------------------------------------
@@ -334,5 +377,116 @@ def test_paired_skill_is_a_ratio_of_means_with_a_paired_interval():
             pd.DataFrame({"method": "SIS", "init_time": keys, "volume_crps": run.values}),
         ]
     )
-    table = Cm.paired_skill_table(scores, ["volume_crps"], key="init_time")
+    table = Cm.paired_skill_table(scores, ["volume_crps"], key="init_time", reference="Open loop")
     assert table.loc[0, "skill"] == pytest.approx(0.25)
+
+
+# ---- skill against climatology and publication figures ----------------------
+
+
+def test_skill_vs_climatology_tables_carry_intervals(results: Path):
+    runs = C.discover_runs(results)
+    entries = C.historic_entries(runs)
+    table = C.skill_vs_climatology(
+        C.historic_scores(entries), C.HISTORIC_SKILL_SCORES, key="water_year", n_boot=500
+    )
+    assert set(table["method"]) == {C.DETERMINISTIC, C.OPEN_LOOP, C.SIS}
+    assert C.CLIMATOLOGY not in set(table["method"])
+    # A single trace is kept only for scores of its mean.
+    assert set(table[table["method"] == C.DETERMINISTIC]["metric"]) == {"mse", "mae"}
+    assert ((table["ci_lower"] <= table["skill"] + 1e-12) & (table["skill"] <= table["ci_upper"] + 1e-12)).all()
+    # Skill is a ratio of means over the water years, against Climatology's own rows.
+    scores = C.historic_scores(entries)
+    run = scores[scores["method"] == C.SIS].set_index("water_year")["crps"]
+    clim = scores[scores["method"] == C.CLIMATOLOGY].set_index("water_year")["crps"]
+    sis = table[(table["method"] == C.SIS) & (table["metric"] == "crps")].iloc[0]
+    assert sis.skill == pytest.approx(1 - run.mean() / clim.loc[run.index].mean())
+
+    forecast = C.forecast_scores(C.forecast_runs(runs))
+    by_issue = C.skill_vs_climatology(
+        forecast, C.FORECAST_SKILL_SCORES, key="init_time", group="init_month", n_boot=500
+    )
+    assert set(by_issue["init_month"]) == {"03-01"}
+    assert {"crps_mean", "volume_crps", "volume_rps"} <= set(by_issue["metric"])
+    with pytest.raises(ValueError, match="Climatology"):
+        C.skill_vs_climatology(forecast[forecast["method"] != C.CLIMATOLOGY], ["crps_mean"], key="init_time")
+
+
+def test_seasonal_and_lead_skill_curves(results: Path):
+    runs = C.discover_runs(results)
+    seasonal = C.seasonal_skill_vs_climatology(C.historic_entries(runs), n_boot=200)
+    assert set(seasonal["method"]) == {C.OPEN_LOOP, C.SIS}
+    assert (seasonal.groupby("method").size() == 365).all()
+    finite = seasonal.dropna(subset=["skill"])
+    assert ((finite["ci_lower"] <= finite["skill"] + 1e-9) & (finite["skill"] <= finite["ci_upper"] + 1e-9)).all()
+    lead = C.lead_skill_vs_climatology(C.forecast_runs(runs), lead_block=7, n_boot=200)
+    assert set(lead["method"]) == {C.OPEN_LOOP, C.SIS}
+    assert (lead["n_issues"] == 4).all()
+    # Pooled over every lead and issue, it is the forecast CRPSS of the month.
+    series = runs["ross_esp_open_loop"].forecast_series
+    valid = np.isfinite(series["crps"]) & np.isfinite(series["crps_ref"])
+    expected = 1 - float(series["crps"].where(valid).sum()) / float(series["crps_ref"].where(valid).sum())
+    pooled = C.lead_skill_vs_climatology(
+        {C.OPEN_LOOP: runs["ross_esp_open_loop"]}, lead_block=1000, n_boot=50
+    )
+    assert pooled["skill"].iloc[0] == pytest.approx(expected)
+
+
+def test_roc_area_matches_the_scores_package_and_mann_whitney():
+    from snowda.adapters.scores import roc_auc
+
+    rng = np.random.default_rng(1)
+    observed = (rng.random(60) < 0.35).astype(float)
+    probability = np.clip(0.4 * observed + rng.random(60) * 0.7, 0, 1).round(1)
+    assert C._auc_mann_whitney(probability, observed) == pytest.approx(roc_auc(probability, observed))
+    scores = pd.DataFrame(
+        {
+            "method": C.OPEN_LOOP,
+            "init_time": pd.date_range("1980-03-01", periods=60, freq="12MS"),
+            "volume_p_below_normal": probability,
+            "volume_obs_below_normal": observed,
+            "volume_p_above_normal": 1 - probability,
+            "volume_obs_above_normal": 1 - observed,
+        }
+    )
+    curves, areas = C.roc_vs_climatology(scores, n_boot=300)
+    below = areas[areas["event"] == "below_normal"].iloc[0]
+    assert below.auc == pytest.approx(roc_auc(probability, observed))
+    assert below.ci_lower <= below.auc <= below.ci_upper
+    assert below.n == 60 and below.n_events == int(observed.sum())
+    assert {"pofd", "pod", "method", "event"} <= set(curves.columns)
+
+
+def test_publication_figures_render_and_save(results: Path, tmp_path: Path):
+    from snowda.viz import publication as P
+
+    runs = C.discover_runs(results)
+    entries = C.historic_entries(runs)
+    forecast_runs = C.forecast_runs(runs)
+    forecast = C.forecast_scores(forecast_runs)
+    historic = C.skill_vs_climatology(C.historic_scores(entries), C.HISTORIC_SKILL_SCORES,
+                                      key="water_year", n_boot=200)
+    curves, areas = C.roc_vs_climatology(forecast, n_boot=100)
+    figures = {
+        "fig1": P.plot_historic_skill({"Season": historic, "Year": historic},
+                                      C.HISTORIC_SKILL_SCORES, xlim=(-1, 1.05)),
+        "fig2": P.plot_seasonal_skill(
+            {"crps": C.seasonal_skill_vs_climatology(entries, n_boot=100)}
+        ),
+        "fig3": P.plot_forecast_skill_by_month(
+            C.skill_vs_climatology(forecast, C.FORECAST_SKILL_SCORES, key="init_time",
+                                   group="init_month", n_boot=200),
+            ["crps_mean", "volume_crps", "peak_crps"],
+        ),
+        "fig4": P.plot_lead_skill(C.lead_skill_vs_climatology(forecast_runs, n_boot=100)),
+        "fig5": P.plot_roc(curves, areas),
+    }
+    for name, figure in figures.items():
+        assert isinstance(figure, Figure)
+        written = P.save_publication_figure(figure, tmp_path / name)
+        assert [path.suffix for path in written] == [".pdf", ".png"]
+        assert all(path.stat().st_size > 0 for path in written)
+        # Journals reject Type 3 fonts: text must be embedded as TrueType.
+        assert b"/Type3" not in (tmp_path / f"{name}.pdf").read_bytes()
+    # Seasonal skill on the synthetic winter baseflow runs off the axis and is noted.
+    assert any("drawn at" in text.get_text() for text in figures["fig2"].texts)

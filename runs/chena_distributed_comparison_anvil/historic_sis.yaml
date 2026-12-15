@@ -195,7 +195,7 @@ evaluation:
   seg: 0
   start_time: "1981-10-01"      # first water year is spin-up and is not scored
   water_year_start_month: 10
-  season_months: [4, 9]         # melt-season scoring window, inclusive
+  season_months: [5, 9]         # melt-season scoring window, inclusive
   min_coverage: 0.9
   figures: true
   figures_swe: true

@@ -9,6 +9,8 @@ by the same code and on the same scale.
 
 from __future__ import annotations
 
+from typing import Sequence
+
 import numpy as np
 
 from snowda.core.particle_filter import weighted_crps_rows
@@ -103,3 +105,92 @@ def interval_coverage(lower: np.ndarray, upper: np.ndarray, obs: np.ndarray) -> 
         return float("nan")
     inside = (y[valid] >= lower[valid]) & (y[valid] <= upper[valid])
     return float(np.mean(inside))
+
+
+# ---- categorical (RPS and ROC events) ----------------------------------------
+
+# Tercile categories (below, near and above normal) of the reference climatology.
+DEFAULT_CATEGORY_QUANTILES = (1.0 / 3.0, 2.0 / 3.0)
+BELOW_NORMAL = "below_normal"
+ABOVE_NORMAL = "above_normal"
+
+
+def category_edges(
+    reference: np.ndarray, quantiles: Sequence[float] = DEFAULT_CATEGORY_QUANTILES
+) -> np.ndarray:
+    """Category boundaries for each row: quantiles of a reference ensemble.
+
+    ``reference`` is ``(time, member)`` (or one row of shape ``(member,)``),
+    normally the observed climatology for that day or window with the
+    verification year left out. Returns ``(time, K - 1)`` boundaries for
+    ``K = len(quantiles) + 1`` categories. A row with fewer finite members
+    than categories is all NaN.
+    """
+    ref = np.atleast_2d(np.asarray(reference, dtype=float))
+    q = np.asarray(quantiles, dtype=float)
+    edges = np.full((ref.shape[0], q.size), np.nan)
+    enough = np.isfinite(ref).sum(axis=1) >= q.size + 1
+    if enough.any():
+        edges[enough] = np.nanquantile(ref[enough], q, axis=1).T
+    return edges
+
+
+def weighted_cumulative_probabilities(
+    values: np.ndarray, weights: np.ndarray, edges: np.ndarray
+) -> np.ndarray:
+    """Forecast probability of not exceeding each boundary, ``(time, K - 1)``.
+
+    ``weights`` come from ``effective_weights`` (zero on missing members), so
+    a likelihood-weighted ensemble issues the probabilities of its weighted
+    distribution. NaN where every member or the boundary is missing.
+    """
+    data = np.atleast_2d(np.asarray(values, dtype=float))
+    w = np.nan_to_num(np.atleast_2d(np.asarray(weights, dtype=float)))
+    w = np.where(np.isfinite(data), w, 0.0)
+    total = w.sum(axis=1)
+    below = data[:, :, None] <= edges[:, None, :]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        cdf = np.sum(w[:, :, None] * below, axis=1) / total[:, None]
+    return np.where((total[:, None] > 0) & np.isfinite(edges), cdf, np.nan)
+
+
+def observed_cumulative(obs: np.ndarray, edges: np.ndarray) -> np.ndarray:
+    """One where the observation does not exceed a boundary, ``(time, K - 1)``."""
+    y = np.atleast_1d(np.asarray(obs, dtype=float))[:, None]
+    out = (y <= edges).astype(float)
+    return np.where(np.isfinite(y) & np.isfinite(edges), out, np.nan)
+
+
+def ranked_probability_score(cdf: np.ndarray, obs_cdf: np.ndarray) -> np.ndarray:
+    """``RPS = sum_k (F_k - O_k)^2`` over the ``K - 1`` cumulative categories.
+
+    The unnormalised form (Epstein 1969; Wilks 2019): zero for a
+    perfect forecast, at most ``K - 1``. The last cumulative category is
+    always one for both and adds nothing. NaN where any term is missing.
+    """
+    terms = np.square(np.asarray(cdf, dtype=float) - np.asarray(obs_cdf, dtype=float))
+    return np.where(np.isfinite(terms).all(axis=1), np.nansum(terms, axis=1), np.nan)
+
+
+def weighted_rps(
+    values: np.ndarray, weights: np.ndarray, obs: np.ndarray, edges: np.ndarray
+) -> np.ndarray:
+    """RPS of a weighted ensemble for each time, categories given by ``edges``."""
+    return ranked_probability_score(
+        weighted_cumulative_probabilities(values, weights, edges),
+        observed_cumulative(obs, edges),
+    )
+
+
+def outer_category_events(
+    cdf: np.ndarray, obs_cdf: np.ndarray
+) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """Probability and outcome of the lowest and highest category, for ROC.
+
+    With terciles these are the below- and above-normal events of seasonal
+    verification (WMO SVS-LRF). Returns ``{event: (probability, observed)}``.
+    """
+    return {
+        BELOW_NORMAL: (cdf[:, 0], obs_cdf[:, 0]),
+        ABOVE_NORMAL: (1.0 - cdf[:, -1], 1.0 - obs_cdf[:, -1]),
+    }

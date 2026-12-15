@@ -692,6 +692,62 @@ def test_compute_esp_metrics_climatology_identical_crpss_is_zero():
     assert float(metrics["crpss_mean"].sel(init_month="02-01")) == pytest.approx(
         0.0, abs=1e-6
     )
+    # The same climatology in categories: identical RPS, so zero RPSS.
+    month = metrics.sel(init_month="02-01")
+    assert float(month["rpss_mean"]) == pytest.approx(0.0, abs=1e-9)
+    np.testing.assert_allclose(month["rps"], month["rps_ref"])
+    assert float(month["rps_mean"]) > 0.0
+    assert float(month["volume_rpss_mean"]) == pytest.approx(0.0, abs=1e-9)
+    assert metrics.attrs["category_quantiles"] == "0.333333,0.666667"
+    assert list(metrics["volume_roc_auc"]["category"].values) == ["below_normal", "above_normal"]
+    assert metrics["roc_auc"].dims == ("init_month", "return_period")
+
+
+def test_compute_esp_metrics_rps_matches_the_per_issue_scores():
+    """Month RPS is the paired mean of each issue's RPS; skill a ratio of means."""
+    from snowda.workflows.evaluate_esp_streamflow import issue_rps_scores
+
+    obs_times = pd.date_range("1990-01-01", "2001-12-31", freq="D")
+    rng = np.random.default_rng(3)
+    obs = _series(obs_times, 10.0 + rng.gamma(2.0, 2.0, obs_times.size))
+    forecasts = []
+    for year in (1999, 2000, 2001):
+        start = pd.Timestamp(year=year, month=2, day=1)
+        days = pd.date_range(start, periods=5, freq="D")
+        truth = np.array([float(obs.sel(time=day)) for day in days])
+        members = {str(m): list(truth + rng.normal(0, 1.5, 5)) for m in range(6)}
+        forecasts.append(_paired_forecast(str(start.date()), members, list(truth)))
+    thresholds = xr.DataArray(
+        [15.0, 20.0], dims=("return_period",), coords={"return_period": [2, 5]}, name="yp"
+    )
+    quantiles = (0.25, 0.5, 0.75)
+    metrics = compute_esp_metrics(
+        forecasts, obs, thresholds, return_periods=[2, 5], crps_method="ecdf",
+        bootstrap_iterations=50,
+        category_quantiles=quantiles,
+    )
+    month = metrics.sel(init_month="02-01")
+    rps, ref, volume, volume_ref = [], [], [], []
+    for forecast in forecasts:
+        columns, by_lead, ref_by_lead = issue_rps_scores(
+            forecast, obs, None, quantiles, exclude_verification_year=True
+        )
+        rps.append(by_lead.values[0])
+        ref.append(ref_by_lead.values[0])
+        volume.append(columns["volume_rps"])
+        volume_ref.append(columns["volume_rps_ref"])
+    np.testing.assert_allclose(month["rps"], np.mean(rps, axis=0))
+    assert float(month["rpss_mean"]) == pytest.approx(1 - np.mean(rps) / np.mean(ref))
+    assert float(month["volume_rpss_mean"]) == pytest.approx(
+        1 - np.mean(volume) / np.mean(volume_ref)
+    )
+    assert (
+        float(month["rpss_mean_ci_lower"])
+        <= float(month["rpss_mean"])
+        <= float(month["rpss_mean_ci_upper"])
+    )
+    assert "volume_rpss_mean_ci_lower" in metrics
+    assert metrics.attrs["category_quantiles"] == "0.25,0.5,0.75"
 
 
 def _ecdf_crps(ensemble: np.ndarray, obs: float) -> float:
@@ -1043,9 +1099,20 @@ def test_evaluate_esp_run_writes_outputs(tmp_path: Path):
     payload = json.loads((eval_dir / "metrics.json").read_text(encoding="utf-8"))
     assert payload["by_init_month"]["02-01"]["n_forecasts"] == 1
     assert payload["by_init_month"]["02-01"]["n_members"] == 3
+    month = payload["by_init_month"]["02-01"]
+    assert {
+        "rps_mean", "rpss_mean", "rpss_by_lead", "roc_auc",
+        "volume_rpss_mean", "volume_rps", "volume_roc_auc",
+    } <= set(month)
+    assert set(month["volume_roc_auc"]) == {"below_normal", "above_normal"}
     with xr.open_dataset(eval_dir / "metrics.nc") as ds:
         assert "crps" in ds
         assert "bss" in ds
+        assert {
+            "rps", "rps_ref", "rpss", "rps_mean", "rpss_mean", "roc_auc",
+            "volume_rps", "volume_rps_ref", "volume_rpss_mean", "volume_roc_auc",
+        } <= set(ds)
+        assert list(ds["volume_roc_auc"]["category"].values) == ["below_normal", "above_normal"]
 
 
 def test_evaluate_esp_streamflow_from_yaml(tmp_path: Path):
@@ -1087,6 +1154,7 @@ def test_evaluate_esp_streamflow_from_yaml(tmp_path: Path):
                 "crps_method: ecdf",
                 "fair_brier: false",
                 "score_peak: true",
+                "category_quantiles: [0.2, 0.8]",
             ]
         )
         + "\n",
@@ -1108,6 +1176,9 @@ def test_evaluate_esp_streamflow_from_yaml(tmp_path: Path):
     assert resolved["bootstrap_circular"] is True
     assert resolved["score_volume"] is True
     assert resolved["bootstrap_iterations"] == 100
+    assert resolved["category_quantiles"] == [0.2, 0.8]
+    assert payload["category_quantiles"] == "0.2,0.8"
+    assert {"peak_rpss_mean", "peak_roc_auc", "volume_rpss_mean"} <= set(march)
 
 
 def _thresholds() -> xr.DataArray:

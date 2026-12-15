@@ -23,6 +23,7 @@ from snowda.evaluation.compare import (
     CLIMATOLOGY,
     CLIMATOLOGY_COLUMN,
     CLIMATOLOGY_ZERO,
+    DEFAULT_REFERENCE,
     DETERMINISTIC,
     ENSEMBLE_ONLY_METRICS,
     METHODS,
@@ -41,6 +42,7 @@ METHOD_COLORS = {
     SIS: "#eb6834",
     SIR: "#1baf7a",
     DETERMINISTIC: "#52514e",
+    CLIMATOLOGY: "#898781",
 }
 INK = "#0b0b0b"
 INK_SECONDARY = "#52514e"
@@ -78,6 +80,18 @@ LABELS = {
     "volume_crpss_mean": "Volume CRPSS",
     "peak_crpss_mean": "Peak CRPSS",
     "volume_spread_skill": "Volume spread / skill",
+    "rps": "RPS",
+    "rpss": "RPSS vs climatology",
+    "roc_auc_below_normal": "ROC area, below normal",
+    "roc_auc_above_normal": "ROC area, above normal",
+    "rps_mean": "Mean RPS",
+    "rpss_mean": "RPSS (pooled over issues and leads)",
+    "volume_rps": "Volume RPS",
+    "volume_rpss_mean": "Volume RPSS",
+    "peak_rps": "Peak RPS",
+    "peak_rpss_mean": "Peak RPSS",
+    "volume_roc_auc_below_normal": "Volume ROC area, below normal",
+    "volume_roc_auc_above_normal": "Volume ROC area, above normal",
     "peak_timing_error_days": "Peak timing error (d)",
     "centre_of_volume_error_days": "Centre-of-volume error (d)",
 }
@@ -166,7 +180,7 @@ def _against_climatology(summary: pd.DataFrame, table: pd.DataFrame, metric: str
 def plot_scorecard(
     summary: pd.DataFrame,
     metrics: Sequence[str],
-    reference: str = OPEN_LOOP,
+    reference: str = DEFAULT_REFERENCE,
     title: str = "",
 ) -> Figure:
     """Pooled scores per method, coloured by gain over climatology where it is stored.
@@ -254,7 +268,7 @@ def _year_baseline(values: pd.DataFrame, metric: str, reference: str) -> pd.Seri
 def plot_paired_by_year(
     scores: pd.DataFrame,
     metric: str,
-    reference: str = OPEN_LOOP,
+    reference: str = DEFAULT_REFERENCE,
     paired: Optional[pd.DataFrame] = None,
 ) -> Figure:
     """Gain over the reference in each water year, one panel per method.
@@ -263,15 +277,20 @@ def plot_paired_by_year(
     row (or zero, for a skill score) and includes every method.
     """
     with comparison_style():
-        if reference == CLIMATOLOGY:
-            methods = _methods_in(scores["method"])
+        stored = reference == CLIMATOLOGY and (
+            metric in CLIMATOLOGY_ZERO or CLIMATOLOGY_COLUMN.get(metric) in scores.columns
+        )
+        if reference == CLIMATOLOGY and not stored and CLIMATOLOGY not in set(scores["method"]):
+            reference = OPEN_LOOP
+        if stored:
+            methods = [m for m in _methods_in(scores["method"]) if m != CLIMATOLOGY]
         else:
             base = scores[scores["method"] == reference].set_index("water_year")
             methods = [m for m in _methods_in(scores["method"]) if m != reference]
         fig, axes = plt.subplots(len(methods), 1, figsize=(11, 2.3 * max(len(methods), 1)), sharex=True, sharey=True, squeeze=False)
         for ax, method in zip(axes[:, 0], methods):
             values = scores[scores["method"] == method].set_index("water_year")
-            if reference == CLIMATOLOGY:
+            if stored:
                 baseline = _year_baseline(values, metric, reference)
                 years = values.index[np.isfinite(values[metric].to_numpy(dtype=float)) & np.isfinite(baseline.to_numpy(dtype=float))]
                 gains = improvement(metric, values.loc[years, metric], baseline.loc[years])
@@ -324,13 +343,15 @@ def plot_seasonal_profile(profile: pd.DataFrame) -> Figure:
     """CRPS and bias through the water year, one line per method."""
     with comparison_style():
         fig, (top, bottom) = plt.subplots(2, 1, figsize=(11, 6.2), sharex=True)
-        methods = _methods_in([m for m, _ in profile.columns])
+        methods = [m for m in _methods_in([m for m, _ in profile.columns]) if m != CLIMATOLOGY]
         days = profile.index.to_numpy()
         for method in methods:
             top.plot(days, profile[(method, "crps")], color=METHOD_COLORS[method], label=method)
             bottom.plot(days, profile[(method, "bias")], color=METHOD_COLORS[method], label=method)
-        if ("Climatology", "crps") in profile:
-            top.plot(days, profile[("Climatology", "crps")], color=CLIMATOLOGY_COLOR, linestyle="--", linewidth=1.3, label="Climatology")
+        if (CLIMATOLOGY, "crps") in profile:
+            top.plot(days, profile[(CLIMATOLOGY, "crps")], color=CLIMATOLOGY_COLOR, linestyle="--", linewidth=1.3, label=CLIMATOLOGY)
+        if (CLIMATOLOGY, "bias") in profile:
+            bottom.plot(days, profile[(CLIMATOLOGY, "bias")], color=CLIMATOLOGY_COLOR, linestyle="--", linewidth=1.3, label=CLIMATOLOGY)
         top.set_ylabel("CRPS (m³/s)")
         top.set_title("Error through the water year (15-day mean over shared years)")
         top.legend(ncols=len(methods) + 1, loc="upper left")
@@ -344,7 +365,7 @@ def plot_seasonal_profile(profile: pd.DataFrame) -> Figure:
 def plot_water_year_comparison(
     entries: Sequence[HistoricEntry],
     water_year: int,
-    reference: str = OPEN_LOOP,
+    reference: str = DEFAULT_REFERENCE,
 ) -> Figure:
     """One panel per method for one water year: 10-90 % band, mean and observation.
 
@@ -567,7 +588,7 @@ def plot_crpss_by_lead(runs: dict[str, RunResult]) -> Figure:
     return fig
 
 
-def plot_lead_skill_vs_reference(skill: pd.DataFrame, reference: str = OPEN_LOOP) -> Optional[Figure]:
+def plot_lead_skill_vs_reference(skill: pd.DataFrame, reference: str = DEFAULT_REFERENCE) -> Optional[Figure]:
     """CRPS skill of each method against the reference, in weekly blocks from 1 May."""
     if skill.empty:
         return None
@@ -605,20 +626,20 @@ def plot_lead_skill_vs_reference(skill: pd.DataFrame, reference: str = OPEN_LOOP
     return fig
 
 
-def plot_paired_scatter(scores: pd.DataFrame, metric: str, reference: str = OPEN_LOOP, scale: float = 1.0, unit: str = "") -> Figure:
+def plot_paired_scatter(scores: pd.DataFrame, metric: str, reference: str = DEFAULT_REFERENCE, scale: float = 1.0, unit: str = "") -> Figure:
     """Each issue's score: reference on x, method on y. Below the diagonal is better (for errors).
 
-    ``reference=CLIMATOLOGY`` puts the stored climatology error on x and
-    includes every method. An error score with no climatology column falls
-    back to the open loop.
+    ``reference=CLIMATOLOGY`` puts the climatology error stored on each row on
+    x and includes every method. An error score with no stored climatology
+    column uses the scored Climatology rows instead, or else the open loop.
     """
     with comparison_style():
         column = CLIMATOLOGY_COLUMN.get(metric) if reference == CLIMATOLOGY else None
         against_climatology = column is not None and column in scores.columns
-        if reference == CLIMATOLOGY and not against_climatology:
+        if reference == CLIMATOLOGY and not against_climatology and CLIMATOLOGY not in set(scores["method"]):
             reference = OPEN_LOOP
         months = sorted(scores["init_month"].unique())
-        methods = _methods_in(scores["method"]) if against_climatology else [
+        methods = [m for m in _methods_in(scores["method"]) if m != CLIMATOLOGY] if against_climatology else [
             m for m in _methods_in(scores["method"]) if m != reference
         ]
         fig, axes = plt.subplots(1, len(months), figsize=(4.0 * len(months), 4.0), squeeze=False)

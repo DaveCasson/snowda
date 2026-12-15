@@ -16,14 +16,19 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
-from snowda.adapters.scores import compute_deterministic_metrics
+from snowda.adapters.scores import compute_deterministic_metrics, roc_auc
 from snowda.config.pysummada import StreamflowEvaluationConfig
 from snowda.evaluation.ensemble_scores import (
     PIT_BINS,
+    category_edges,
     interval_coverage,
+    observed_cumulative,
+    outer_category_events,
+    ranked_probability_score,
     pit_histogram,
     spread_skill_ratio,
     weighted_crps,
+    weighted_cumulative_probabilities,
     weighted_pit,
 )
 from snowda.evaluation.weights import (
@@ -42,6 +47,8 @@ ESTIMATE_ENSEMBLE = "ensemble"
 # Filter weights from the assimilation applied to the same members.
 ESTIMATE_WEIGHTED = "weighted"
 ESTIMATE_DETERMINISTIC = "deterministic"
+# The observed flow on the same calendar day in the other water years.
+ESTIMATE_CLIMATOLOGY = "climatology"
 
 _CENTRAL_METRICS = ("kge", "rho", "alpha", "beta", "nse", "pbias", "pearsonr", "rmse", "mae")
 
@@ -102,6 +109,20 @@ def climatology_reference(
     own = np.asarray(table.columns)[None, :] == np.asarray(water_years)[:, None]
     reference[own] = np.nan
     return reference
+
+
+def _fill_leap_day(reference: np.ndarray, times: pd.DatetimeIndex) -> np.ndarray:
+    """Reference with 29 February of non-leap years taken from 28 February.
+
+    Window volumes and peaks need every day of a member; without this a
+    leap water year would keep only the leap-year members of climatology.
+    """
+    filled = reference.copy()
+    leap_days = np.flatnonzero((np.asarray(times.month) == 2) & (np.asarray(times.day) == 29))
+    for i in leap_days[leap_days > 0]:
+        previous = filled[i - 1]
+        filled[i] = np.where(np.isnan(filled[i]) & np.isfinite(previous), previous, filled[i])
+    return filled
 
 
 def _central_metrics(sim: np.ndarray, obs: np.ndarray, times: pd.DatetimeIndex) -> dict[str, float]:
@@ -202,6 +223,27 @@ def _window_signatures(
     return out
 
 
+def _rps(rps: np.ndarray, rps_reference: np.ndarray) -> dict[str, float]:
+    """Mean RPS, mean climatology RPS and RPSS (ratio of means) on paired days."""
+    out = {"rps": float("nan"), "rps_climatology": float("nan"), "rpss": float("nan")}
+    valid = np.isfinite(rps) & np.isfinite(rps_reference)
+    if not valid.any():
+        return out
+    out["rps"] = float(np.mean(rps[valid]))
+    out["rps_climatology"] = float(np.mean(rps_reference[valid]))
+    if out["rps_climatology"] > 0:
+        out["rpss"] = 1.0 - out["rps"] / out["rps_climatology"]
+    return out
+
+
+def _roc_aucs(cdf: np.ndarray, obs_cdf: np.ndarray) -> dict[str, float]:
+    """ROC area for the lowest and highest category (below / above normal)."""
+    return {
+        f"roc_auc_{event}": roc_auc(probability, observed)
+        for event, (probability, observed) in outer_category_events(cdf, obs_cdf).items()
+    }
+
+
 def _probabilistic(
     values: np.ndarray,
     weights: np.ndarray,
@@ -210,6 +252,8 @@ def _probabilistic(
     crps_reference: np.ndarray,
     lower: np.ndarray,
     upper: np.ndarray,
+    rps: np.ndarray,
+    rps_reference: np.ndarray,
 ) -> dict[str, float]:
     valid = np.isfinite(crps) & np.isfinite(crps_reference)
     out = {
@@ -219,6 +263,7 @@ def _probabilistic(
         "spread_skill": float("nan"),
         "coverage_80": float("nan"),
     }
+    out.update(_rps(rps, rps_reference))
     if not valid.any():
         return out
     out["crps"] = float(np.mean(crps[valid]))
@@ -346,9 +391,10 @@ def evaluate_historic(
     water_years = water_year_of(times, evaluation.water_year_start_month)
     season = in_season(times, evaluation.season_months)
 
-    estimates: dict[str, np.ndarray] = {
-        ESTIMATE_DETERMINISTIC if deterministic else ESTIMATE_ENSEMBLE: effective_weights(
-            values, None
+    estimates: dict[str, tuple[np.ndarray, np.ndarray]] = {
+        ESTIMATE_DETERMINISTIC if deterministic else ESTIMATE_ENSEMBLE: (
+            values,
+            effective_weights(values, None),
         )
     }
     if weights is not None and not deterministic:
@@ -357,7 +403,7 @@ def evaluate_historic(
             raise ValueError(
                 "Weights do not cover every member and day of the simulation."
             )
-        estimates[ESTIMATE_WEIGHTED] = effective_weights(values, aligned)
+        estimates[ESTIMATE_WEIGHTED] = (values, effective_weights(values, aligned))
     primary = ESTIMATE_WEIGHTED if ESTIMATE_WEIGHTED in estimates else next(iter(estimates))
 
     reference = climatology_reference(
@@ -367,6 +413,19 @@ def evaluate_historic(
         evaluation.water_year_start_month,
     )
     crps_reference = weighted_crps(reference, effective_weights(reference, None), y)
+    # The climatological ensemble is scored as one more estimate, by the same
+    # code, so every score has a climatology value to compare runs against.
+    estimates[ESTIMATE_CLIMATOLOGY] = (reference, effective_weights(reference, None))
+    simulated = np.isfinite(values).any(axis=1)
+    signature_data = {name: data for name, (data, _) in estimates.items()}
+    signature_data[ESTIMATE_CLIMATOLOGY] = _fill_leap_day(reference, times)
+    # Categories (terciles by default) of the same day-of-year climatology.
+    edges = category_edges(reference, evaluation.category_quantiles)
+    obs_cdf = observed_cumulative(y, edges)
+    reference_cdf = weighted_cumulative_probabilities(
+        reference, effective_weights(reference, None), edges
+    )
+    rps_reference = ranked_probability_score(reference_cdf, obs_cdf)
     with np.errstate(all="ignore"), warnings.catch_warnings():
         warnings.simplefilter("ignore", category=RuntimeWarning)
         climatology_mean = np.nanmean(reference, axis=1)
@@ -377,19 +436,26 @@ def evaluate_historic(
         "climatology_mean": ("time", climatology_mean),
         "climatology_median": ("time", climatology_median),
         "crps_climatology": ("time", crps_reference),
+        "rps_climatology": ("time", rps_reference),
+        "category_edges": (("time", "category_edge"), edges),
     }
     rows: list[dict[str, Any]] = []
     summary: dict[str, Any] = {}
-    for name, w in estimates.items():
-        central = weighted_mean(values, w)
-        central = np.where(np.isfinite(values).any(axis=1), central, np.nan)
-        bands = weighted_quantiles(values, w, QUANTILES)
-        crps = weighted_crps(values, w, y)
-        pit_low, pit_high = weighted_pit(values, w, y)
+    for name, (data, w) in estimates.items():
+        central = weighted_mean(data, w)
+        central = np.where(np.isfinite(data).any(axis=1), central, np.nan)
+        # Climatology is scored only on the days the run itself has output.
+        scored_central = np.where(simulated, central, np.nan)
+        bands = weighted_quantiles(data, w, QUANTILES)
+        crps = weighted_crps(data, w, y)
+        cdf = weighted_cumulative_probabilities(data, w, edges)
+        rps = ranked_probability_score(cdf, obs_cdf)
+        pit_low, pit_high = weighted_pit(data, w, y)
         lower, upper = bands[:, 0], bands[:, -1]
         series[f"{name}_mean"] = ("time", central)
         series[f"{name}_quantiles"] = (("time", "quantile"), bands)
         series[f"{name}_crps"] = ("time", crps)
+        series[f"{name}_rps"] = ("time", rps)
         if name == ESTIMATE_WEIGHTED:
             series["weights"] = (("time", "member"), w)
             series["n_eff"] = ("time", n_eff(w))
@@ -404,7 +470,7 @@ def evaluate_historic(
                 (WINDOW_SEASON, in_year & season),
             ):
                 n_days = int(mask.sum())
-                paired = mask & np.isfinite(y) & np.isfinite(central)
+                paired = mask & np.isfinite(y) & np.isfinite(scored_central)
                 expected = _expected_days(
                     int(water_year), window, evaluation
                 )
@@ -431,16 +497,25 @@ def evaluate_historic(
                 )
                 row.update(
                     _probabilistic(
-                        values[paired],
+                        data[paired],
                         w[paired],
                         y[paired],
                         crps[paired],
                         crps_reference[paired],
                         lower[paired],
                         upper[paired],
+                        rps[paired],
+                        rps_reference[paired],
                     )
                 )
-                row.update(_window_signatures(values[mask], w[mask], y[mask], times[mask]))
+                row.update(
+                    _window_signatures(
+                        signature_data[name][mask & simulated],
+                        w[mask & simulated],
+                        y[mask & simulated],
+                        times[mask & simulated],
+                    )
+                )
                 estimate_rows.append(row)
         rows.extend(estimate_rows)
 
@@ -464,17 +539,20 @@ def evaluate_historic(
             )
             pooled.update(
                 _probabilistic(
-                    values[mask],
+                    data[mask],
                     w[mask],
                     y[mask],
                     crps[mask],
                     crps_reference[mask],
                     lower[mask],
                     upper[mask],
+                    rps[mask],
+                    rps_reference[mask],
                 )
             )
+            pooled.update(_roc_aucs(cdf[mask], obs_cdf[mask]))
             pooled.update(_across_years(table[table["window"] == window]))
-            if not deterministic:
+            if data.shape[1] > 1:
                 pooled["pit_histogram"] = pit_histogram(
                     pit_low[mask], pit_high[mask], PIT_BINS
                 ).tolist()
@@ -486,6 +564,7 @@ def evaluate_historic(
             "time": times.to_numpy(),
             "member": members,
             "quantile": list(QUANTILES),
+            "category_quantile": ("category_edge", list(evaluation.category_quantiles)),
         },
     )
     dataset["water_year"] = ("time", water_years)
@@ -499,6 +578,10 @@ def evaluate_historic(
             "climatology_benchmark": (
                 "mae_skill against the climatological median; mse_skill and "
                 "anomaly_correlation against the climatological mean"
+            ),
+            "rps": (
+                "ranked probability score, sum over cumulative categories bounded by "
+                "the category_quantile quantiles of the day-of-year climatology"
             ),
             "crps_reference": (
                 "observed flow on the same calendar day in the other water years "
@@ -520,6 +603,7 @@ def evaluate_historic(
             "water_year_start_month": int(evaluation.water_year_start_month),
             "season_months": list(evaluation.season_months),
             "min_coverage": float(evaluation.min_coverage),
+            "category_quantiles": list(evaluation.category_quantiles),
             "period": [str(times.min()), str(times.max())] if times.size else [],
             "estimates": summary,
         },

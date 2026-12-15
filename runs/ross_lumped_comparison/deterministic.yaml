@@ -16,7 +16,7 @@ time_delta_days: 1
 summa_exe: /Users/dcasson/GitHub/summa/bin/summa.exe
 summa_log: false
 base_file_manager: /Users/dcasson/GitHub/snowda/models/ross_lumped/SUMMA/fileManagerEnsMean.txt
-forcing_file_base: /Users/dcasson/Data/snowda/summa/ross_lumped/forcing/mean/ross
+forcing_file_base: /Users/dcasson/Data/snowda/summa/ross_lumped/forcing/mean
 num_ens: 1
 file_manager_dir: /Users/dcasson/GitHub/snowda/models/ross_lumped/SUMMA/
 file_list_dir: /Users/dcasson/GitHub/snowda/models/ross_lumped/SUMMA/
@@ -28,7 +28,7 @@ mizuroute:
   control_file: /Users/dcasson/Data/snowda/summa/ross_lumped/settings/mizuRoute/mizuroute.control
   ancil_dir: /Users/dcasson/Data/snowda/summa/ross_lumped/settings/mizuRoute/
   case_name: ross
-  restart_write: never
+  restart_write: last
   log_output: false
 
 # ---- Evaluation: keep this block identical in every file of this folder ----
@@ -40,7 +40,7 @@ evaluation:
   seg: 0
   start_time: "1981-10-01"      # first water year is spin-up and is not scored
   water_year_start_month: 10
-  season_months: [4, 9]         # melt-season scoring window, inclusive
+  season_months: [5, 9]         # melt-season scoring window, inclusive
   min_coverage: 0.9
   figures: true
   figures_swe: true
