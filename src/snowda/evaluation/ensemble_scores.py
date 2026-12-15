@@ -142,7 +142,8 @@ def weighted_cumulative_probabilities(
 
     ``weights`` come from ``effective_weights`` (zero on missing members), so
     a likelihood-weighted ensemble issues the probabilities of its weighted
-    distribution. NaN where every member or the boundary is missing.
+    distribution. NaN where every member or the boundary is missing. A ratio
+    that rounds a ulp outside ``[0, 1]`` is clipped back into that range.
     """
     data = np.atleast_2d(np.asarray(values, dtype=float))
     w = np.nan_to_num(np.atleast_2d(np.asarray(weights, dtype=float)))
@@ -151,7 +152,8 @@ def weighted_cumulative_probabilities(
     below = data[:, :, None] <= edges[:, None, :]
     with np.errstate(invalid="ignore", divide="ignore"):
         cdf = np.sum(w[:, :, None] * below, axis=1) / total[:, None]
-    return np.where((total[:, None] > 0) & np.isfinite(edges), cdf, np.nan)
+    cdf = np.where((total[:, None] > 0) & np.isfinite(edges), cdf, np.nan)
+    return np.clip(cdf, 0.0, 1.0)
 
 
 def observed_cumulative(obs: np.ndarray, edges: np.ndarray) -> np.ndarray:

@@ -99,6 +99,7 @@ def _event_probability(
 
     ``weights`` (same dims as ``values``) are member weights, such as the
     likelihood weights of an SIS issue; ``None`` weights members equally.
+    A ratio that rounds a ulp outside ``[0, 1]`` is clipped back into that range.
     """
     finite = np.isfinite(values)
     w = xr.ones_like(values, dtype=float) if weights is None else weights.astype(float)
@@ -107,7 +108,7 @@ def _event_probability(
     total = w.sum(dim=dim)
     with np.errstate(invalid="ignore", divide="ignore"):
         probability = (w * hits).sum(dim=dim) / total
-    return probability.where(total > 0)
+    return probability.where(total > 0).clip(min=0.0, max=1.0)
 
 
 def _binary_from_probability(

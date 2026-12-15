@@ -5,7 +5,7 @@
 #SBATCH -e /home/x-dcasson/GitRepos/snowda/shell_scripts/logs/%x-%j.err
 #SBATCH -N 1
 #SBATCH --cpus-per-task=8
-#SBATCH --time=0-06:00:00
+#SBATCH --time=0-02:00:00
 #SBATCH --mail-type=END,FAIL
 #SBATCH --mail-user=dcasson@ucalgary.ca
 
@@ -33,7 +33,7 @@ set -euo pipefail
 
 REPO="${SNOWDA_REPO:-/home/x-dcasson/GitRepos/snowda}"
 VENV="${SNOWDA_VENV:-/home/x-dcasson/snowda/bin/activate}"
-RESULTS="${SNOWDA_RESULTS:-$REPO/outputs/chena_lumped_comparison}"
+RESULTS="${SNOWDA_RESULTS:-$REPO/outputs/ross_lumped_comparison}"
 
 discover_runs() {
   local root="$1"

@@ -239,6 +239,40 @@ def test_outer_category_events_and_roc_auc():
     assert np.isnan(roc_auc([0.2, 0.4], [0, 0]))
 
 
+def test_weighted_cdf_clips_a_rounding_overshoot_before_roc():
+    """A weighted fraction can round one ulp above 1; ROC rejects that."""
+    values = np.arange(8, dtype=float)[None, :]
+    raw = np.array(
+        [
+            [
+                0.6393313800665879,
+                0.8050548331450097,
+                0.9636708728449709,
+                0.15052483042117748,
+                0.48221238819933654,
+                0.8947158621961735,
+                0.4227169069454373,
+                0.5895020620840481,
+            ]
+        ]
+    )
+    edges = np.array([[1.0, 7.0], [1.0, 7.0]])
+    weights = effective_weights(values, raw)
+    below = values[:, :, None] <= edges[:1, None, :]
+    total = weights.sum(axis=1)
+    unclipped = np.sum(weights[:, :, None] * below, axis=1) / total[:, None]
+    assert unclipped[0, -1] > 1.0
+
+    cdf = weighted_cumulative_probabilities(np.vstack([values, values]), weights, edges)
+    assert np.isfinite(cdf).all()
+    assert ((cdf >= 0.0) & (cdf <= 1.0)).all()
+    cdf[1] = [0.2, 0.4]
+    observed = observed_cumulative(np.array([0.0, 30.0]), edges)
+    probability, outcome = outer_category_events(cdf, observed)["above_normal"]
+    assert probability[0] == 0.0
+    assert roc_auc(probability, outcome) == pytest.approx(1.0)
+
+
 # ---- synthetic run directories ----------------------------------------------
 
 
