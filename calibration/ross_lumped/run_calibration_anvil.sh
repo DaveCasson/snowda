@@ -24,10 +24,10 @@ set -euo pipefail
 
 REPO=/home/x-dcasson/GitRepos/snowda
 EXE=/home/x-dcasson/GitRepos/summa/bin/summa_sundials_mizuroute_opt.exe
-CALIB=$REPO/calibration/ross_lumped
+CALIB=$REPO/calibration/
 CONFIG=$CALIB/ross_lumped_dds.toml
 COLD_STATE=$REPO/models/ross_lumped/states/coldState.nc
-SCRATCH_ROOT=/anvil/scratch/x-dcasson/snowda/calibration/ross_lumped
+SCRATCH_ROOT=/anvil/scratch/x-dcasson/snowda/calibration/
 
 MODE="${1:-full}"
 case "$MODE" in

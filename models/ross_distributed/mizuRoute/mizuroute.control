@@ -15,7 +15,7 @@
 <case_name>             run_1    ! Simulation case name
 <sim_start>             1980-01-01 01:00:00    ! Time of simulation start
 <sim_end>               2024-12-28 23:00:00    ! Time of simulation end
-<route_opt>             1    ! Routing scheme. 0 -> accumRunoff, 1 -> IRF-UH, 2 -> KWT, 3 -> KW, 4 -> MC, 5 -> DW
+<route_opt>             3    ! Routing scheme. 0 -> accumRunoff, 1 -> IRF-UH, 2 -> KWT, 3 -> KW, 4 -> MC, 5 -> DW
 <newFileFrequency>      single    ! Output file frequency (single, yearly, monthly, daily)
 <outputFrequency>       daily    ! Output averaging frequency
 <restart_write>         last    ! Restart writing option

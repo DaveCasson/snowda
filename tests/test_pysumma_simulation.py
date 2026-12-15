@@ -233,6 +233,115 @@ def test_run_simulation_raises_with_summa_stdout(monkeypatch: pytest.MonkeyPatch
         run_simulation("summa.exe", "fileManager.txt", run_suffix="esp_m001", log_stdout=False)
 
 
+def test_run_simulation_retries_infeasible_state_with_ida(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    applied: list[dict | None] = []
+    caller_config = {
+        "manager": {"simStartTime": "1993-04-01 00:00"},
+        "decisions": {"snowLayers": "CLM_2010"},
+    }
+
+    class Simulation:
+        def __init__(self, _executable: str, _filemanager: str) -> None:
+            self.stdout = ""
+            self.stderr = ""
+            self.status = None
+            self._config = None
+
+        def apply_config(self, config: dict) -> None:
+            self._config = config
+
+        def run(self, **_kwargs: object) -> str:
+            applied.append(self._config)
+            decisions = (self._config or {}).get("decisions") or {}
+            if decisions.get("num_method") == "ida":
+                self.status = "Success"
+                self.stdout = "FORTRAN STOP: finished simulation successfully.\n"
+            else:
+                self.status = "Error"
+                self.stdout = "FATAL ERROR: state vector not feasible\n"
+            return self.status
+
+    monkeypatch.setattr(
+        "snowda.adapters.pysumma._require_pysumma",
+        lambda: SimpleNamespace(Simulation=Simulation),
+    )
+    simulation = run_simulation(
+        "/home/x-dcasson/GitRepos/summa/bin/summa_sundials.exe",
+        "fileManager.txt",
+        run_suffix="esp_m003_2009040100_year1993",
+        sim_config=caller_config,
+        log_stdout=False,
+    )
+    assert simulation.status == "Success"
+    assert applied[0]["decisions"] == {"snowLayers": "CLM_2010"}
+    assert applied[1]["decisions"]["num_method"] == "ida"
+    assert applied[1]["decisions"]["snowLayers"] == "CLM_2010"
+    assert applied[1]["manager"]["simStartTime"] == "1993-04-01 00:00"
+    assert "num_method" not in caller_config["decisions"]
+
+
+def test_run_simulation_does_not_retry_other_sundials_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    launches = {"n": 0}
+
+    class Simulation:
+        def __init__(self, _executable: str, _filemanager: str) -> None:
+            self.stdout = "cannot open forcingFileList.txt\n"
+            self.stderr = ""
+            self.status = "Error"
+
+        def run(self, **_kwargs: object) -> str:
+            launches["n"] += 1
+            self.status = "Error"
+            return self.status
+
+    monkeypatch.setattr(
+        "snowda.adapters.pysumma._require_pysumma",
+        lambda: SimpleNamespace(Simulation=Simulation),
+    )
+    with pytest.raises(RuntimeError, match="cannot open forcingFileList.txt"):
+        run_simulation(
+            "summa_sundials.exe",
+            "fileManager.txt",
+            run_suffix="esp_m003",
+            log_stdout=False,
+        )
+    assert launches["n"] == 1
+
+
+def test_run_simulation_does_not_retry_infeasible_state_without_sundials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    launches = {"n": 0}
+
+    class Simulation:
+        def __init__(self, _executable: str, _filemanager: str) -> None:
+            self.stdout = "FATAL ERROR: state vector not feasible\n"
+            self.stderr = ""
+            self.status = "Error"
+
+        def run(self, **_kwargs: object) -> str:
+            launches["n"] += 1
+            self.status = "Error"
+            return self.status
+
+    monkeypatch.setattr(
+        "snowda.adapters.pysumma._require_pysumma",
+        lambda: SimpleNamespace(Simulation=Simulation),
+    )
+    with pytest.raises(RuntimeError, match="state vector not feasible"):
+        run_simulation(
+            "summa.exe",
+            "fileManager.txt",
+            run_suffix="esp_m003",
+            log_stdout=False,
+        )
+    assert launches["n"] == 1
+
+
 def test_run_simulation_returns_when_summa_succeeds(monkeypatch: pytest.MonkeyPatch) -> None:
     class Simulation:
         def __init__(self, _executable: str, _filemanager: str) -> None:

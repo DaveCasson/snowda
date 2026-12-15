@@ -197,7 +197,7 @@ def _write_mizuroute(
     path.parent.mkdir(parents=True, exist_ok=True)
     xr.Dataset(
         {
-            "IRFroutedRunoff": xr.DataArray(
+            "KWroutedRunoff": xr.DataArray(
                 np.asarray(values, dtype=float).reshape(len(times), 1),
                 dims=("time", "seg"),
                 coords={"time": times, "seg": [0]},

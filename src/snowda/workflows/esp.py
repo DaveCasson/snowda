@@ -15,6 +15,7 @@ import pandas as pd
 import xarray as xr
 
 from snowda.adapters.mizuroute import (
+    is_mizuroute_cold_start,
     read_control_value,
 )
 from snowda.adapters.pysumma import get_file_manager_value, netcdf_lock, run_simulation
@@ -370,7 +371,12 @@ def _ensure_mizuroute_restart(
     output_dir.mkdir(parents=True, exist_ok=True)
     if restart_in is None:
         init_state_name = read_control_value(Path(mizu.control_file), "fname_state_in")
-        if init_state_name:
+        if is_mizuroute_cold_start(init_state_name):
+            log.info(
+                "mizuRoute cold start (%s); no initial state file is copied",
+                init_state_name,
+            )
+        elif init_state_name:
             copy_optional_resource(
                 None,
                 [mizu.ancil_dir, control_parent],

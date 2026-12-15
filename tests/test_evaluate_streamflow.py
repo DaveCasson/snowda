@@ -344,7 +344,7 @@ def test_evaluate_deterministic_run_writes_into_run_dir(tmp_path: Path):
     nc_path = tmp_path / "mizuroute_deterministic.nc"
     xr.Dataset(
         {
-            "IRFroutedRunoff": xr.DataArray(
+            "KWroutedRunoff": xr.DataArray(
                 values.reshape(5, 1),
                 dims=("time", "seg"),
                 coords={"time": time, "seg": [0]},

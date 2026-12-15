@@ -21,8 +21,8 @@ basin_dir = "models/{case_name}"
 
 # The driver first spins up for the year before start_time with the baseline
 # parameters, so forcing must cover that year.
-start_time = "2023-10-01 00:00"
-end_time   = "2024-10-02 00:00"
+start_time = "1984-10-01 00:00"
+end_time   = "2024-10-01 00:00"
 time_zone  = "utcTime"
 
 use_mizuroute    = true
@@ -118,28 +118,34 @@ n_samples = 5000
 # Half-open window start_date <= t < end_date on period-ending stamps, so
 # start_date = D+1 begins scoring with day D, and the day before end_date is
 # the last day scored.
-start_date = "2020-01-02"
+start_date = "1985-10-01"
 end_date   = "2024-08-01"
 
 write_aligned = true
 
-# Optimization target: ordinary streamflow KGE.
 [[calibration.target]]
-name          = "streamflow_kge"
+name          = "streamflow_nse_power_075"
 variable      = "streamflow"
-spatial_unit  = "domain"
 obs_path      = "{home}/data/"
 obs_file      = "@OBS_FILE@"
 vname_obs     = "q_obs"
-metric        = "kge"
-obs_transform = "none"
+metric        = "nse"
+obs_transform = "0.75"
 weight        = 1.0
 
-# Diagnostic target: NSE of log-transformed flow, excluded from DDS selection.
+[[calibration.target]]
+name          = "streamflow_nse"
+variable      = "streamflow"
+obs_path      = "{home}/data/"
+obs_file      = "@OBS_FILE@"
+vname_obs     = "q_obs"
+metric        = "nse"
+obs_transform = "none"
+weight        = 0.0
+
 [[calibration.target]]
 name          = "streamflow_nse_log"
 variable      = "streamflow"
-spatial_unit  = "domain"
 obs_path      = "{home}/data/"
 obs_file      = "@OBS_FILE@"
 vname_obs     = "q_obs"
@@ -147,22 +153,19 @@ metric        = "nse"
 obs_transform = "log"
 weight        = 0.0
 
-# Diagnostic only: NSE on Box-Cox-transformed streamflow, lambda = 0.25.
 [[calibration.target]]
-name          = "streamflow_nse_boxcox_025"
+name          = "streamflow_kge"
 variable      = "streamflow"
-spatial_unit  = "domain"
 obs_path      = "{home}/data/"
 obs_file      = "@OBS_FILE@"
 vname_obs     = "q_obs"
-metric        = "nse"
-obs_transform = "boxcox"
-boxcox_lambda = 0.25
+metric        = "kge"
+obs_transform = "none"
 weight        = 0.0
 
 [calibration.parameters]
 
-frozenPrecipMultip  = { lower = 0.5000,     upper = 2.5000 }
+frozenPrecipMultip  = { lower = 0.8000,     upper = 1.2000 }
 tempCritRain        = { lower = 270.1600,   upper = 276.1600 }
 Fcapil              = { lower = 0.0100,     upper = 0.1100 }
 summerLAI           = { lower = 0.2000,     upper = 10.0000 }

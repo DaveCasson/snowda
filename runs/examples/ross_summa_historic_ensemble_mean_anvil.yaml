@@ -39,6 +39,6 @@ mizuroute:
 
 evaluation:
   obs_csv: //home/x-dcasson/GitRepos/snowda/data/ross_daily_discharge.csv
-  variable: IRFroutedRunoff
+  variable: KWroutedRunoff
   resample: 1D
   seg: 0

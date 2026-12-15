@@ -9,7 +9,7 @@ run_name: timestamp
 sim_nc: /home/x-dcasson/GitRepos/snowda/outputs/ross_summa_deterministic/20260916T181206Z/mizuroute/mizuroute_deterministic.nc
 obs_csv: /home/x-dcasson/GitRepos/snowda/data/ross_daily_discharge.csv
 
-variable: IRFroutedRunoff
+variable: KWroutedRunoff
 resample: 1D
 seg: 0
 start_time: null

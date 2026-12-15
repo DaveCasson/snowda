@@ -14,6 +14,15 @@ def _pad_field(value: str, width: int = 20) -> str:
     return f"{value:{width}}"
 
 
+def is_mizuroute_cold_start(name: str | None) -> bool:
+    """True when ``fname_state_in`` tells mizuRoute to initialize channel state itself.
+
+    The standalone binary treats ``none`` and ``coldstart`` (any case) as a cold
+    start and does not open a restart file.
+    """
+    return (name or "").strip().lower() in {"none", "coldstart"}
+
+
 def read_control_value(control_file: str | Path, key: str) -> str | None:
     """Return the first whitespace-delimited value for `<key>` in a control file."""
     token = f"<{key}>"

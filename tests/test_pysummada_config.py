@@ -520,7 +520,7 @@ def test_load_streamflow_evaluation(tmp_path: Path) -> None:
     cfg = load_pysummada_config(config_file)
     assert cfg.evaluation is not None
     assert cfg.evaluation.obs_csv == obs.resolve()
-    assert cfg.evaluation.variable == "IRFroutedRunoff"
+    assert cfg.evaluation.variable == "KWroutedRunoff"
     assert cfg.evaluation.resample == "1D"
     validate_deterministic_config(cfg)
 

@@ -78,15 +78,16 @@ def test_run_ensemble_logs_each_member(monkeypatch: pytest.MonkeyPatch, caplog) 
     snowda_logger.propagate = True
     try:
         with caplog.at_level(logging.INFO, logger="snowda.snowda.adapters.pysumma"):
-            summary = pysumma_adapter.run_ensemble(
-                "summa.exe",
-                {
-                    "001": {"file_manager": "fileManagerEns001.txt"},
-                    "002": {"file_manager": "fileManagerEns002.txt"},
-                },
-                run_suffix="2014_02_01",
-                log_stdout=True,
-            )
+            with pytest.raises(RuntimeError, match="member 2 failed") as raised:
+                pysumma_adapter.run_ensemble(
+                    "summa.exe",
+                    {
+                        "001": {"file_manager": "fileManagerEns001.txt"},
+                        "002": {"file_manager": "fileManagerEns002.txt"},
+                    },
+                    run_suffix="2014_02_01",
+                    log_stdout=True,
+                )
     finally:
         snowda_logger.propagate = propagate
 
@@ -96,7 +97,7 @@ def test_run_ensemble_logs_each_member(monkeypatch: pytest.MonkeyPatch, caplog) 
     assert any("SUMMA member 001 complete" in message for message in messages)
     assert any("SUMMA member 002 finished with status Error" in message for message in messages)
     assert "SUMMA ensemble finished: 1/2 successful" in messages
-    assert summary == {"Success": ["001"], "Error": ["002"], "Other": []}
+    assert "SUMMA ensemble members failed: 002" in str(raised.value)
     assert _Simulation.initialized == 0
 
 

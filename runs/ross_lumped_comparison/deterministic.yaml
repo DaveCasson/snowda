@@ -35,7 +35,7 @@ mizuroute:
 evaluation:
   obs_csv: /Users/dcasson/GitHub/snowda/data/ross_daily_discharge.csv
   thresholds_csv: /Users/dcasson/GitHub/snowda/models/ross_lumped/thresholds/ross_thresholds.csv
-  variable: IRFroutedRunoff
+  variable: KWroutedRunoff
   resample: 1D
   seg: 0
   start_time: "1981-10-01"      # first water year is spin-up and is not scored

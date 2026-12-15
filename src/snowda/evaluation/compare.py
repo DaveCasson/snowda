@@ -33,7 +33,30 @@ DETERMINISTIC = "Deterministic"
 OPEN_LOOP = "Open loop"
 SIS = "SIS"
 SIR = "SIR"
+CLIMATOLOGY = "Climatology"
 METHODS = (DETERMINISTIC, OPEN_LOOP, SIS, SIR)
+
+# Skill scores whose zero is observed streamflow climatology.
+CLIMATOLOGY_ZERO = frozenset(
+    {
+        "crpss",
+        "mse_skill",
+        "mae_skill",
+        "anomaly_correlation",
+        "crpss_mean",
+        "volume_crpss",
+        "peak_crpss",
+        "volume_crpss_mean",
+        "peak_crpss_mean",
+    }
+)
+# Error scores stored beside the climatology error on the same row.
+CLIMATOLOGY_COLUMN = {
+    "crps": "crps_climatology",
+    "crps_mean": "crps_ref_mean",
+    "volume_crps": "volume_crps_ref",
+    "peak_crps": "peak_crps_ref",
+}
 
 METHOD_BY_MODE = {
     "deterministic": DETERMINISTIC,
@@ -674,6 +697,60 @@ def paired_table(
     return pd.DataFrame(rows)
 
 
+def climatology_reference_values(frame: pd.DataFrame, metric: str) -> Optional[pd.Series]:
+    """Climatology benchmark for ``metric`` on each row of ``frame``.
+
+    Skill scores are measured from zero. Error scores use the climatology
+    column stored beside them. ``None`` means this evaluation did not store
+    a climatology benchmark for the metric.
+    """
+    if metric in CLIMATOLOGY_ZERO:
+        return pd.Series(0.0, index=frame.index)
+    column = CLIMATOLOGY_COLUMN.get(metric)
+    if column and column in frame.columns:
+        return frame[column]
+    return None
+
+
+def paired_against_climatology(
+    scores: pd.DataFrame,
+    metrics: Sequence[str],
+    *,
+    key: str,
+    group: Optional[str] = None,
+    **kwargs: Any,
+) -> pd.DataFrame:
+    """Paired comparison of every method with observed streamflow climatology.
+
+    Same table as ``paired_table``. Metrics with no stored climatology
+    benchmark are left out, including historic volume and peak scores.
+    """
+    rows = []
+    groups = [(None, scores)] if group is None else list(scores.groupby(group, sort=True))
+    for group_value, frame in groups:
+        for method in [m for m in METHODS if m in set(frame["method"])]:
+            other = frame[frame["method"] == method].set_index(key)
+            for metric in metrics:
+                if metric not in other:
+                    continue
+                baseline = climatology_reference_values(other, metric)
+                if baseline is None:
+                    continue
+                result = paired_comparison(
+                    other[metric],
+                    baseline,
+                    metric,
+                    method=method,
+                    reference=CLIMATOLOGY,
+                    **kwargs,
+                )
+                row = result.__dict__ | {"significant": result.significant}
+                if group is not None:
+                    row = {group: group_value} | row
+                rows.append(row)
+    return pd.DataFrame(rows)
+
+
 def seasonal_error_profile(
     entries: Sequence[HistoricEntry], window_days: int = 15
 ) -> pd.DataFrame:
@@ -863,6 +940,68 @@ def lead_skill_against_reference(
                         "init_month": month,
                         "method": method,
                         "lead_start": int(block) * lead_block,
+                        "skill_vs_reference": float(skill),
+                    }
+                )
+    return pd.DataFrame(rows)
+
+
+def lead_days_until(init_month: str, when: tuple[int, int] = (5, 1), year: int = 2001) -> int:
+    """Days from an issue date ``MM-DD`` to ``when`` in a non-leap ``year``.
+
+    February 29 is before March, so a 1 March, 1 April or 1 May issue has the
+    same lead to 1 May in a leap year. Negative when the issue is after ``when``.
+    """
+    month_text, day_text = str(init_month).split("-")
+    issue = pd.Timestamp(year=year, month=int(month_text), day=int(day_text))
+    target = pd.Timestamp(year=year, month=when[0], day=when[1])
+    return int((target - issue) / pd.Timedelta(days=1))
+
+
+def lead_skill_against_climatology(
+    runs: dict[str, RunResult],
+    *,
+    lead_block: int = 7,
+    start: tuple[int, int] | None = (5, 1),
+) -> pd.DataFrame:
+    """CRPS skill of each run against observed streamflow climatology, by lead.
+
+    ``1 - mean CRPS(run) / mean CRPS(climatology)`` on lead blocks of
+    ``lead_block`` days. Needs ``forecast/series.nc`` with ``crps`` and
+    ``crps_ref``. Every method is included, the open loop among them.
+
+    ``start`` drops leads before that month and day and aligns the blocks to
+    it, so the first block begins on 1 May. ``None`` keeps every lead, counted
+    from the issue date.
+    """
+    rows = []
+    for method, run in runs.items():
+        series = run.forecast_series
+        if series is None or "crps" not in series or "crps_ref" not in series:
+            continue
+        run_all = series["crps"]
+        ref_all = series["crps_ref"]
+        months = series["init_month"].values
+        for month in sorted(set(months)):
+            pick = months == month
+            run_crps = run_all.isel(init_time=pick)
+            ref_crps = ref_all.isel(init_time=pick)
+            offset = max(lead_days_until(str(month), start), 0) if start else 0
+            run_crps = run_crps.isel(lead=run_crps["lead"] >= offset)
+            ref_crps = ref_crps.isel(lead=ref_crps["lead"] >= offset)
+            if run_crps.sizes.get("lead", 0) == 0:
+                continue
+            valid = np.isfinite(run_crps) & np.isfinite(ref_crps)
+            blocks = (run_crps["lead"] - offset) // lead_block
+            num = run_crps.where(valid).groupby(blocks).mean(...)
+            den = ref_crps.where(valid).groupby(blocks).mean(...)
+            skill_by_block = (1.0 - num / den.where(den > 1e-9)).to_series().dropna()
+            for block, skill in skill_by_block.items():
+                rows.append(
+                    {
+                        "init_month": month,
+                        "method": method,
+                        "lead_start": offset + int(block) * lead_block,
                         "skill_vs_reference": float(skill),
                     }
                 )

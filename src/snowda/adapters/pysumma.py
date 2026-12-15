@@ -329,6 +329,7 @@ def run_ensemble(
     if log_stdout:
         log.info("SUMMA ensemble summary: %s", summary)
         log.info("SUMMA stdout (001): %s", simulations["001"].stdout)
+    _raise_ensemble_failures(simulations, summary)
     return summary
 
 
@@ -477,6 +478,47 @@ def _refresh_staged_inputs(simulation: Any, sim_config: Dict[str, Any]) -> None:
         simulation.initial_conditions = simulation.manager.initial_conditions
 
 
+def _raise_ensemble_failures(simulations: Dict[str, Any], summary: Dict[str, list[str]]) -> None:
+    """Stop after a partial ensemble instead of routing members that never wrote output."""
+    failed = summary["Error"] + summary["Other"]
+    if not failed:
+        return
+    lines = [f"SUMMA ensemble members failed: {', '.join(sorted(failed))}"]
+    for name in sorted(failed):
+        simulation = simulations[name]
+        stdout = getattr(simulation, "stdout", None) or ""
+        stderr = getattr(simulation, "stderr", None) or ""
+        detail = stdout[-2000:]
+        if stderr.strip():
+            detail = f"{detail}\n{stderr[-1000:]}"
+        status = getattr(simulation, "status", "Unknown")
+        lines.append(f"{name} ({status})\n{detail}")
+    raise RuntimeError("\n".join(lines))
+
+
+def _with_ida_decision(sim_config: Dict[str, Any] | None) -> Dict[str, Any]:
+    """Return a copy of ``sim_config`` that selects the SUNDIALS IDA solver."""
+    config = dict(sim_config or {})
+    decisions = dict(config.get("decisions") or {})
+    decisions["num_method"] = "ida"
+    config["decisions"] = decisions
+    return config
+
+
+def _retry_infeasible_with_ida(summa_exe: str, simulation: Any) -> bool:
+    """True when this executable can rerun an infeasible state with IDA.
+
+    The homegrown Newton solver returns a fatal error, and the timestep is
+    not halved. IDA is linked into ``summa_sundials`` and does not take that
+    path. Other binaries and other SUMMA failures are left alone.
+    """
+    if "sundials" not in Path(summa_exe).name:
+        return False
+    stdout = getattr(simulation, "stdout", None) or ""
+    stderr = getattr(simulation, "stderr", None) or ""
+    return "state vector not feasible" in stdout or "state vector not feasible" in stderr
+
+
 def _raise_summa_failure(simulation: Any, run_suffix: str | None) -> None:
     stdout = getattr(simulation, "stdout", None) or ""
     stderr = getattr(simulation, "stderr", None) or ""
@@ -540,16 +582,21 @@ def run_simulation(
     ``cleanup_staged_config`` true deletes the ``.pysumma/<run_suffix>``
     settings copy after a successful run. A failed run keeps it so the
     staged inputs can be inspected.
+
+    A ``summa_sundials`` run whose stdout or stderr reports
+    ``state vector not feasible`` is launched once more with
+    ``num_method`` set to ``ida``. The caller's ``sim_config`` is not
+    changed. Any other failure is raised immediately.
     """
     ps = _require_pysumma()
     staging_root: list[Any] = [None]
 
-    def _launch() -> Any:
+    def _launch(active_config: Dict[str, Any] | None) -> Any:
         sim = ps.Simulation(summa_exe, file_manager)
         staging_root[0] = getattr(sim, "config_path", None)
-        if sim_config:
-            sim.apply_config(sim_config)
-            _refresh_staged_inputs(sim, sim_config)
+        if active_config:
+            sim.apply_config(active_config)
+            _refresh_staged_inputs(sim, active_config)
         # pysumma defaults ``write_config`` to true when the argument is omitted.
         if write_configuration_name is not None or write_config is not False:
             _retarget_staging_manager(sim)
@@ -583,14 +630,28 @@ def run_simulation(
             _drop_simulation_datasets(sim)
         return sim
 
-    if open_output:
-        sim = _launch()
-    else:
+    def _execute(active_config: Dict[str, Any] | None) -> Any:
+        if open_output:
+            return _launch(active_config)
         with netcdf_lock:
-            sim = _launch()
-        _finish_simulation(sim)
+            launched = _launch(active_config)
+        _finish_simulation(launched)
+        return launched
+
+    sim = _execute(sim_config)
     if log_stdout:
         log.info("SUMMA stdout: %s", sim.stdout)
+    infeasible = getattr(sim, "status", None) != "Success" and _retry_infeasible_with_ida(
+        summa_exe, sim
+    )
+    if infeasible:
+        log.warning(
+            "SUMMA state vector not feasible (%s); retrying with num_method ida",
+            run_suffix or "simulation",
+        )
+        sim = _execute(_with_ida_decision(sim_config))
+        if log_stdout:
+            log.info("SUMMA stdout: %s", sim.stdout)
     if getattr(sim, "status", None) != "Success":
         _raise_summa_failure(sim, run_suffix)
     if cleanup_staged_config:

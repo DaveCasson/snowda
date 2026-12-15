@@ -244,6 +244,37 @@ def test_bias_corrected_scores_are_used_when_present(tmp_path: Path):
 # ---- figures ----------------------------------------------------------------
 
 
+def test_climatology_reference_includes_every_method(results: Path):
+    runs = C.discover_runs(results)
+    entries = C.historic_entries(runs)
+    historic = C.historic_scores(entries)
+    table = C.paired_against_climatology(historic, ["crps", "mse_skill"], key="water_year")
+    assert set(table["reference"]) == {C.CLIMATOLOGY}
+    assert C.OPEN_LOOP in set(table["method"])
+    skill = table.set_index(["method", "metric"]).loc[(C.OPEN_LOOP, "mse_skill"), "mean_improvement"]
+    expected = historic.loc[historic["method"] == C.OPEN_LOOP, "mse_skill"].mean()
+    assert skill == pytest.approx(expected)
+    # A metric with no stored climatology benchmark is omitted.
+    missing = C.paired_against_climatology(historic, ["peak_crps"], key="water_year")
+    assert missing.empty
+
+    forecast_runs = C.forecast_runs(runs)
+    forecast = C.forecast_scores(forecast_runs)
+    by_month = C.paired_against_climatology(
+        forecast, ["crps_mean", "volume_crps", "peak_crps"], key="init_time", group="init_month"
+    )
+    assert set(by_month["reference"]) == {C.CLIMATOLOGY}
+    assert C.OPEN_LOOP in set(by_month["method"])
+    lead = C.lead_skill_against_climatology(forecast_runs)
+    assert not lead.empty
+    assert set(lead["method"]) == set(forecast_runs)
+    # Synthetic issues are 1 March; 1 May is lead 61, and blocks are aligned to it.
+    assert lead["lead_start"].min() == 61
+    assert C.lead_days_until("03-01") == 61
+    assert C.lead_days_until("04-01") == 30
+    assert C.lead_days_until("05-01") == 0
+
+
 def test_every_comparison_figure_renders(results: Path):
     runs = C.discover_runs(results)
     entries = C.historic_entries(runs)
@@ -252,8 +283,12 @@ def test_every_comparison_figure_renders(results: Path):
     forecast_runs = C.forecast_runs(runs)
     forecast = C.forecast_scores(forecast_runs)
     summary = C.forecast_summary(forecast_runs)
+    clim = C.paired_against_climatology(scores, ["crps", "mse_skill"], key="water_year")
+    card = C.historic_summary(entries, metrics=[*C.HISTORIC_SUMMARY_METRICS, "crps_climatology"])
     figures = [
-        V.plot_scorecard(C.historic_summary(entries), ["kge", "crps", "crpss", "mse_skill"]),
+        V.plot_scorecard(card, ["kge", "crps", "crpss", "mse_skill"]),
+        V.plot_paired_by_year(scores, "crps", C.CLIMATOLOGY, paired=clim),
+        V.plot_paired_by_year(scores, "mse_skill", C.CLIMATOLOGY, paired=clim),
         V.plot_paired_by_year(scores, "crps", paired=paired),
         V.plot_score_distributions(scores, ["crpss", "peak_timing_error_days"]),
         V.plot_seasonal_profile(C.seasonal_error_profile(entries)),
@@ -262,7 +297,10 @@ def test_every_comparison_figure_renders(results: Path):
         V.plot_da_diagnostics({C.SIS: runs["ross_esp_sis"]}),
         V.plot_crpss_by_lead(forecast_runs),
         V.plot_lead_skill_vs_reference(C.lead_skill_against_reference(forecast_runs)),
+        V.plot_lead_skill_vs_reference(C.lead_skill_against_climatology(forecast_runs), C.CLIMATOLOGY),
         V.plot_paired_scatter(forecast, "volume_crps", scale=1e-9),
+        V.plot_paired_scatter(forecast, "volume_crps", C.CLIMATOLOGY, scale=1e-9, unit="volume CRPS (km³)"),
+        V.plot_paired_scatter(forecast, "crps_mean", C.CLIMATOLOGY, unit="mean CRPS (m³/s)"),
         V.plot_volume_intervals(forecast, "03-01"),
         V.plot_forecast_fans(forecast_runs, "2003-03-01"),
         V.plot_rank_histograms(forecast_runs),
@@ -273,6 +311,7 @@ def test_every_comparison_figure_renders(results: Path):
     for figure in figures:
         assert isinstance(figure, Figure)
         figure.canvas.draw()
+        matplotlib.pyplot.close(figure)
 
 
 def test_paired_skill_is_a_ratio_of_means_with_a_paired_interval():

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from snowda.adapters.mizuroute import (
+    is_mizuroute_cold_start,
     read_control_value,
     run_mizuroute,
     update_control_file,
@@ -277,7 +278,13 @@ def mizuroute_run_dirs(run_dir: Path) -> tuple[Path, Path]:
 
 def _seed_mizuroute_initial_state(
     mizu_cfg: MizuRouteEspConfig, restart_dir: Path, sim_start: datetime
-) -> str:
+) -> str | None:
+    """Copy the named initial state into ``restart_dir``.
+
+    ``none`` and ``coldstart`` stay in the control file. mizuRoute initializes
+    channel state itself for those tokens, so no restart file is copied and
+    the return value is ``None``.
+    """
     control_parent = Path(mizu_cfg.control_file).parent
     fallback_dirs = [
         mizu_cfg.ancil_dir,
@@ -285,6 +292,9 @@ def _seed_mizuroute_initial_state(
         control_parent / "restart_files",
     ]
     from_control = read_control_value(mizu_cfg.control_file, "fname_state_in")
+    if is_mizuroute_cold_start(from_control):
+        log.info("mizuRoute cold start (%s); no initial state file is copied", from_control)
+        return None
     dated_name = f"{mizu_cfg.case_name}.r.{sim_start.strftime('%Y-%m-%d')}-00000.nc"
     for state_name in (from_control, dated_name):
         if not state_name:

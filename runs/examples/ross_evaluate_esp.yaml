@@ -10,7 +10,7 @@ run_dir: /Users/dcasson/GitHub/snowda/outputs/ross_summa_esp/20261022T225336Z
 obs_csv: /home/x-dcasson/GitRepos/snowda/data/ross_daily_discharge.csv
 thresholds_csv: /home/x-dcasson/GitRepos/snowda/data/ross_thresholds.csv
 
-variable: IRFroutedRunoff
+variable: KWroutedRunoff
 resample: 1D
 seg: 0
 

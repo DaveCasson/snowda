@@ -49,7 +49,7 @@ esp:
     log_output: false
 evaluation:
   obs_csv: /home/x-dcasson/GitRepos/snowda/data/chena_daily_discharge.csv
-  variable: IRFroutedRunoff
+  variable: KWroutedRunoff
   resample: 1D
   seg: 0
   start_time: '2012-10-01'

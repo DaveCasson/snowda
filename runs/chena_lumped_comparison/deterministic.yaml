@@ -34,7 +34,7 @@ mizuroute:
 # ---- Evaluation: keep this block identical in every file of this folder ----
 evaluation:
   obs_csv: /Users/dcasson/GitHub/snowda/data/chena_daily_discharge.csv
-  variable: IRFroutedRunoff
+  variable: KWroutedRunoff
   resample: 1D
   seg: 0
   start_time: "1981-10-01"      # first water year is spin-up and is not scored

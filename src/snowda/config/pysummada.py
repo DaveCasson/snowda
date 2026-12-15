@@ -46,7 +46,7 @@ def default_output_dir(case_name: str) -> Path:
 @dataclass(frozen=True)
 class StreamflowEvaluationConfig:
     obs_csv: Path
-    variable: str = "IRFroutedRunoff"
+    variable: str = "KWroutedRunoff"
     resample: Optional[str] = "1D"
     seg: int = 0
     reach_id: Any | None = None
@@ -1138,7 +1138,7 @@ def _load_evaluation_config(
         swe=bool(raw.get("swe", True)),
         forecast=dict(forecast),
         obs_csv=Path(obs_csv),
-        variable=str(raw.get("variable", "IRFroutedRunoff")),
+        variable=str(raw.get("variable", "KWroutedRunoff")),
         resample=None if resample is None else str(resample),
         seg=int(raw.get("seg", 0)),
         reach_id=reach_id,

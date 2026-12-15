@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from typing import Iterator, Optional, Sequence
 
 import matplotlib as mpl
+import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -19,6 +20,9 @@ from matplotlib.colors import LinearSegmentedColormap, TwoSlopeNorm
 from matplotlib.figure import Figure
 
 from snowda.evaluation.compare import (
+    CLIMATOLOGY,
+    CLIMATOLOGY_COLUMN,
+    CLIMATOLOGY_ZERO,
     DETERMINISTIC,
     ENSEMBLE_ONLY_METRICS,
     METHODS,
@@ -28,6 +32,7 @@ from snowda.evaluation.compare import (
     HistoricEntry,
     RunResult,
     improvement,
+    lead_days_until,
 )
 
 # Reference palette (dataviz skill): categorical slots 1-3 validate all-pairs.
@@ -43,7 +48,7 @@ INK_MUTED = "#898781"
 GRID = "#e1e0d9"
 BASELINE = "#c3c2b7"
 SURFACE = "#fcfcfb"
-CLIMATOLOGY = "#898781"
+CLIMATOLOGY_COLOR = "#898781"
 # Diverging: red (worse) - neutral grey - blue (better).
 DIVERGING = LinearSegmentedColormap.from_list(
     "better_worse", ["#e34948", "#f0efec", "#2a78d6"]
@@ -146,28 +151,53 @@ def _method_legend(fig_or_ax, methods: Sequence[str], **kwargs) -> None:
 # ---- historic ---------------------------------------------------------------
 
 
+def _against_climatology(summary: pd.DataFrame, table: pd.DataFrame, metric: str) -> Optional[pd.Series]:
+    """Gain of each method over climatology, or None when no benchmark is stored."""
+    if metric in CLIMATOLOGY_ZERO:
+        return pd.Series(improvement(metric, table[metric], 0.0), index=table.index)
+    column = CLIMATOLOGY_COLUMN.get(metric)
+    if column and column in summary.columns:
+        benchmark = summary.loc[table.index, column]
+        if np.isfinite(benchmark.to_numpy(dtype=float)).any():
+            return pd.Series(improvement(metric, table[metric], benchmark), index=table.index)
+    return None
+
+
 def plot_scorecard(
     summary: pd.DataFrame,
     metrics: Sequence[str],
     reference: str = OPEN_LOOP,
     title: str = "",
 ) -> Figure:
-    """Pooled scores per method, coloured by gain over the reference.
+    """Pooled scores per method, coloured by gain over climatology where it is stored.
 
-    Cell text is the score itself. Colour is the gain over ``reference``,
-    scaled per column by the largest gain or loss, blue better and red worse.
+    Cell text is the score itself. Colour is the gain over observed streamflow
+    climatology for scores that have that benchmark (skill scores from zero,
+    CRPS from ``crps_climatology``). Other columns are coloured against
+    ``reference`` and marked †. Blue is better and red is worse, each column
+    scaled by its largest gain or loss.
     """
     with comparison_style():
         table = summary.loc[[m for m in METHODS if m in summary.index], list(metrics)]
-        gains = pd.DataFrame(
-            {
-                metric: improvement(metric, table[metric], table.loc[reference, metric])
-                for metric in metrics
-            },
-            index=table.index,
-        )
-        # A single trace's CRPS is its absolute error: not comparable with an ensemble.
+        clim_metrics = []
+        gain_columns = {}
         for metric in metrics:
+            against_clim = _against_climatology(summary, table, metric)
+            if against_clim is not None:
+                gain_columns[metric] = against_clim
+                clim_metrics.append(metric)
+            elif reference in table.index:
+                gain_columns[metric] = pd.Series(
+                    improvement(metric, table[metric], table.loc[reference, metric]),
+                    index=table.index,
+                )
+            else:
+                gain_columns[metric] = pd.Series(np.nan, index=table.index)
+        gains = pd.DataFrame(gain_columns, index=table.index)
+        # A single trace's CRPS is its absolute error, so it stays uncoloured
+        # when the column is a comparison with an ensemble run.
+        open_loop_columns = [metric for metric in metrics if metric not in clim_metrics]
+        for metric in open_loop_columns:
             if metric in ENSEMBLE_ONLY_METRICS and DETERMINISTIC in gains.index:
                 gains.loc[DETERMINISTIC, metric] = np.nan
         scale = gains.abs().max().replace(0, np.nan)
@@ -181,19 +211,44 @@ def plot_scorecard(
             for j, metric in enumerate(metrics):
                 value = table.loc[method, metric]
                 text = "–" if not np.isfinite(value) else f"{value:.2f}"
-                if method == DETERMINISTIC and metric in ENSEMBLE_ONLY_METRICS and np.isfinite(value):
+                if (
+                    method == DETERMINISTIC
+                    and metric in open_loop_columns
+                    and metric in ENSEMBLE_ONLY_METRICS
+                    and np.isfinite(value)
+                ):
                     text += "*"
                 ax.text(j, i, text, ha="center", va="center", fontsize=8.5, color=INK)
         ax.set_xticks(range(len(metrics)))
-        ax.set_xticklabels([label(m) for m in metrics], rotation=35, ha="right")
+        ax.set_xticklabels(
+            [label(metric) + ("" if metric in clim_metrics else " †") for metric in metrics],
+            rotation=35,
+            ha="right",
+        )
         ax.set_yticks(range(len(table)))
         ax.set_yticklabels(table.index)
         ax.tick_params(length=0)
-        ax.set_title(title or f"Scorecard: blue is better than {reference}, red is worse")
-        if DETERMINISTIC in table.index and any(m in ENSEMBLE_ONLY_METRICS for m in metrics):
-            fig.text(0.01, 0.0, "* single trace: CRPS is its absolute error, not comparable with an ensemble (left uncoloured)",
-                     fontsize=8, color=INK_MUTED, ha="left", va="bottom")
+        ax.set_title(title or "Scorecard: blue is better than climatology, red is worse")
+        notes = []
+        if open_loop_columns:
+            notes.append(f"† compared with {reference}; no climatology score is stored for that column.")
+        if DETERMINISTIC in table.index and any(
+            metric in ENSEMBLE_ONLY_METRICS for metric in open_loop_columns
+        ):
+            notes.append("* single trace: CRPS is its absolute error, not comparable with an ensemble (left uncoloured).")
+        if notes:
+            fig.text(0.01, 0.0, " ".join(notes), fontsize=8, color=INK_MUTED, ha="left", va="bottom")
     return fig
+
+
+def _year_baseline(values: pd.DataFrame, metric: str, reference: str) -> pd.Series:
+    """Reference score aligned to ``values`` (indexed by water year)."""
+    if reference == CLIMATOLOGY:
+        if metric in CLIMATOLOGY_ZERO:
+            return pd.Series(0.0, index=values.index)
+        column = CLIMATOLOGY_COLUMN[metric]
+        return values[column]
+    return values[metric]
 
 
 def plot_paired_by_year(
@@ -202,15 +257,27 @@ def plot_paired_by_year(
     reference: str = OPEN_LOOP,
     paired: Optional[pd.DataFrame] = None,
 ) -> Figure:
-    """Gain over the reference in each water year, one panel per method."""
+    """Gain over the reference in each water year, one panel per method.
+
+    ``reference=CLIMATOLOGY`` uses the climatology benchmark stored on each
+    row (or zero, for a skill score) and includes every method.
+    """
     with comparison_style():
-        base = scores[scores["method"] == reference].set_index("water_year")[metric]
-        methods = [m for m in _methods_in(scores["method"]) if m != reference]
-        fig, axes = plt.subplots(len(methods), 1, figsize=(11, 2.3 * len(methods)), sharex=True, sharey=True, squeeze=False)
+        if reference == CLIMATOLOGY:
+            methods = _methods_in(scores["method"])
+        else:
+            base = scores[scores["method"] == reference].set_index("water_year")
+            methods = [m for m in _methods_in(scores["method"]) if m != reference]
+        fig, axes = plt.subplots(len(methods), 1, figsize=(11, 2.3 * max(len(methods), 1)), sharex=True, sharey=True, squeeze=False)
         for ax, method in zip(axes[:, 0], methods):
-            values = scores[scores["method"] == method].set_index("water_year")[metric]
-            years = values.index.intersection(base.index)
-            gains = improvement(metric, values.loc[years], base.loc[years])
+            values = scores[scores["method"] == method].set_index("water_year")
+            if reference == CLIMATOLOGY:
+                baseline = _year_baseline(values, metric, reference)
+                years = values.index[np.isfinite(values[metric].to_numpy(dtype=float)) & np.isfinite(baseline.to_numpy(dtype=float))]
+                gains = improvement(metric, values.loc[years, metric], baseline.loc[years])
+            else:
+                years = values.index.intersection(base.index)
+                gains = improvement(metric, values.loc[years, metric], base.loc[years, metric])
             ax.bar(years, gains, width=0.75, color=METHOD_COLORS[method], linewidth=0)
             _zero_line(ax)
             text = f"{method} vs {reference}"
@@ -263,7 +330,7 @@ def plot_seasonal_profile(profile: pd.DataFrame) -> Figure:
             top.plot(days, profile[(method, "crps")], color=METHOD_COLORS[method], label=method)
             bottom.plot(days, profile[(method, "bias")], color=METHOD_COLORS[method], label=method)
         if ("Climatology", "crps") in profile:
-            top.plot(days, profile[("Climatology", "crps")], color=CLIMATOLOGY, linestyle="--", linewidth=1.3, label="Climatology")
+            top.plot(days, profile[("Climatology", "crps")], color=CLIMATOLOGY_COLOR, linestyle="--", linewidth=1.3, label="Climatology")
         top.set_ylabel("CRPS (m³/s)")
         top.set_title("Error through the water year (15-day mean over shared years)")
         top.legend(ncols=len(methods) + 1, loc="upper left")
@@ -279,18 +346,25 @@ def plot_water_year_comparison(
     water_year: int,
     reference: str = OPEN_LOOP,
 ) -> Figure:
-    """One panel per method for one water year: 10-90 % band, mean and observation."""
+    """One panel per method for one water year: 10-90 % band, mean and observation.
+
+    The dashed line is the observed day-of-year climatological mean when
+    ``series.nc`` has it. Otherwise it is the mean of ``reference``.
+    """
     with comparison_style():
         fig, axes = plt.subplots(len(entries), 1, figsize=(11, 2.5 * len(entries)), sharex=True, sharey=True, squeeze=False)
+        climatology = None
         reference_mean = None
         for entry in entries:
-            if entry.method == reference and entry.run.historic_series is not None:
-                series = entry.run.historic_series
-                keep = series["water_year"].values == water_year
-                reference_mean = (
-                    pd.DatetimeIndex(series["time"].values[keep]),
-                    series[f"{entry.estimate}_mean"].values[keep],
-                )
+            series = entry.run.historic_series
+            if series is None:
+                continue
+            keep = series["water_year"].values == water_year
+            times = pd.DatetimeIndex(series["time"].values[keep])
+            if climatology is None and "climatology_mean" in series:
+                climatology = (times, series["climatology_mean"].values[keep])
+            if entry.method == reference:
+                reference_mean = (times, series[f"{entry.estimate}_mean"].values[keep])
         for ax, entry in zip(axes[:, 0], entries):
             series = entry.run.historic_series
             if series is None:
@@ -303,7 +377,9 @@ def plot_water_year_comparison(
             if entry.method != DETERMINISTIC:
                 ax.fill_between(times, bands[:, 0], bands[:, -1], color=color, alpha=0.18, linewidth=0, label="10–90 %")
             ax.plot(times, series[f"{entry.estimate}_mean"].values[keep], color=color, label=f"{entry.method} mean")
-            if reference_mean is not None and entry.method != reference:
+            if climatology is not None:
+                ax.plot(*climatology, color=CLIMATOLOGY_COLOR, linewidth=1.1, linestyle="--", label="Climatology")
+            elif reference_mean is not None and entry.method != reference:
                 ax.plot(*reference_mean, color=METHOD_COLORS[reference], linewidth=1.0, linestyle="--", label=f"{reference} mean")
             ax.plot(times, series["obs"].values[keep], color=INK, linewidth=1.3, label="Observed")
             scores = entry.run.historic_scores
@@ -432,69 +508,136 @@ def plot_swe_comparison(runs: dict[str, RunResult], water_year: int, start_month
 # ---- forecast ---------------------------------------------------------------
 
 
+# Axis year for valid dates. Non-leap, and February 29 is before the issue
+# dates, so 1 May falls on the same lead in every year.
+_AXIS_YEAR = 2001
+_MELT_START = (5, 1)
+_MELT_END = (8, 1)
+
+
+def _valid_dates(init_month: str, lead_days: np.ndarray) -> pd.DatetimeIndex:
+    """Calendar date of each lead for an issue on ``init_month`` (``MM-DD``)."""
+    month_text, day_text = str(init_month).split("-")
+    issue = pd.Timestamp(year=_AXIS_YEAR, month=int(month_text), day=int(day_text))
+    return issue + pd.to_timedelta(np.asarray(lead_days), unit="D")
+
+
+def _melt_season_axis(ax) -> None:
+    """Valid-date axis from 1 May through 1 August, labelled by month."""
+    ax.set_xlim(pd.Timestamp(_AXIS_YEAR, *_MELT_START), pd.Timestamp(_AXIS_YEAR, *_MELT_END))
+    ax.xaxis.set_major_locator(mdates.MonthLocator())
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%b"))
+    ax.set_xlabel("Valid date")
+
+
 def plot_crpss_by_lead(runs: dict[str, RunResult]) -> Figure:
-    """CRPSS against climatology by lead, one panel per issue month, with 90 % CIs."""
+    """CRPSS against climatology from 1 May, one panel per issue month, with 90 % CIs."""
     with comparison_style():
         months = sorted({str(m) for run in runs.values() for m in run.forecast_metrics["init_month"].values})
-        fig, axes = plt.subplots(1, len(months), figsize=(4.2 * len(months), 3.6), sharey=True, squeeze=False)
+        fig, axes = plt.subplots(
+            1, len(months), figsize=(4.2 * len(months), 3.6), sharex=True, sharey=True, squeeze=False
+        )
         for ax, month in zip(axes[0], months):
+            start_lead = max(lead_days_until(month, _MELT_START, _AXIS_YEAR), 0)
             for method, run in runs.items():
                 metrics = run.forecast_metrics
                 if month not in metrics["init_month"].values:
                     continue
                 skill = metrics["crpss"].sel(init_month=month)
-                lead = skill["lead"].values
+                lead = np.asarray(skill["lead"].values)
+                keep = lead >= start_lead
+                dates = _valid_dates(month, lead[keep])
                 color = METHOD_COLORS[method]
                 if "crpss_ci_lower" in metrics:
-                    ax.fill_between(lead, metrics["crpss_ci_lower"].sel(init_month=month), metrics["crpss_ci_upper"].sel(init_month=month), color=color, alpha=0.15, linewidth=0)
-                ax.plot(lead, skill, color=color, label=method)
+                    lower = np.asarray(metrics["crpss_ci_lower"].sel(init_month=month).values)[keep]
+                    upper = np.asarray(metrics["crpss_ci_upper"].sel(init_month=month).values)[keep]
+                    ax.fill_between(dates, lower, upper, color=color, alpha=0.15, linewidth=0)
+                ax.plot(dates, np.asarray(skill.values)[keep], color=color, label=method)
             _zero_line(ax)
+            _melt_season_axis(ax)
             ax.set_title(f"Issued {month}", fontsize=10)
-            ax.set_xlabel("Lead (days)")
         axes[0, 0].set_ylabel("CRPSS vs climatology")
         _method_legend(fig, list(runs), loc="upper right", ncols=len(runs))
-        fig.suptitle("Daily-flow forecast skill by lead (shaded: 90 % bootstrap CI)", x=0.01, ha="left", fontsize=11.5)
+        fig.suptitle(
+            "Daily-flow forecast skill from 1 May (shaded: 90 % bootstrap CI)",
+            x=0.01,
+            ha="left",
+            fontsize=11.5,
+        )
     return fig
 
 
 def plot_lead_skill_vs_reference(skill: pd.DataFrame, reference: str = OPEN_LOOP) -> Optional[Figure]:
-    """CRPS skill of each method against the reference forecast, by lead block."""
+    """CRPS skill of each method against the reference, in weekly blocks from 1 May."""
     if skill.empty:
         return None
     with comparison_style():
         months = sorted(skill["init_month"].unique())
-        fig, axes = plt.subplots(1, len(months), figsize=(4.2 * len(months), 3.4), sharey=True, squeeze=False)
+        fig, axes = plt.subplots(
+            1, len(months), figsize=(4.2 * len(months), 3.4), sharex=True, sharey=True, squeeze=False
+        )
         for ax, month in zip(axes[0], months):
             rows = skill[skill["init_month"] == month]
+            start = pd.Timestamp(_AXIS_YEAR, *_MELT_START)
             for method in _methods_in(rows["method"]):
-                part = rows[rows["method"] == method]
-                ax.plot(part["lead_start"], part["skill_vs_reference"], color=METHOD_COLORS[method], marker="o", markersize=3.5, label=method)
+                part = rows[rows["method"] == method].sort_values("lead_start")
+                dates = _valid_dates(month, part["lead_start"].to_numpy())
+                keep = dates >= start
+                ax.plot(
+                    dates[keep],
+                    part["skill_vs_reference"].to_numpy()[keep],
+                    color=METHOD_COLORS[method],
+                    marker="o",
+                    markersize=3.5,
+                    label=method,
+                )
             _zero_line(ax)
+            _melt_season_axis(ax)
             ax.set_title(f"Issued {month}", fontsize=10)
-            ax.set_xlabel("Lead (days, weekly blocks)")
         axes[0, 0].set_ylabel(f"CRPS skill vs {reference}")
         _method_legend(fig, _methods_in(skill["method"]), loc="upper right", ncols=3)
-        fig.suptitle(f"Where in the forecast horizon assimilation helps (above 0 beats {reference})", x=0.01, ha="left", fontsize=11.5)
+        fig.suptitle(
+            f"CRPS skill from 1 May, in weekly blocks (above 0 beats {reference})",
+            x=0.01,
+            ha="left",
+            fontsize=11.5,
+        )
     return fig
 
 
 def plot_paired_scatter(scores: pd.DataFrame, metric: str, reference: str = OPEN_LOOP, scale: float = 1.0, unit: str = "") -> Figure:
-    """Each issue's score: reference on x, method on y. Below the diagonal is better (for errors)."""
+    """Each issue's score: reference on x, method on y. Below the diagonal is better (for errors).
+
+    ``reference=CLIMATOLOGY`` puts the stored climatology error on x and
+    includes every method. An error score with no climatology column falls
+    back to the open loop.
+    """
     with comparison_style():
+        column = CLIMATOLOGY_COLUMN.get(metric) if reference == CLIMATOLOGY else None
+        against_climatology = column is not None and column in scores.columns
+        if reference == CLIMATOLOGY and not against_climatology:
+            reference = OPEN_LOOP
         months = sorted(scores["init_month"].unique())
-        methods = [m for m in _methods_in(scores["method"]) if m != reference]
+        methods = _methods_in(scores["method"]) if against_climatology else [
+            m for m in _methods_in(scores["method"]) if m != reference
+        ]
         fig, axes = plt.subplots(1, len(months), figsize=(4.0 * len(months), 4.0), squeeze=False)
-        base = scores[scores["method"] == reference].set_index("init_time")
+        base = None if against_climatology else scores[scores["method"] == reference].set_index("init_time")
         for ax, month in zip(axes[0], months):
             limit = 0.0
             for method in methods:
                 rows = scores[(scores["method"] == method) & (scores["init_month"] == month)].set_index("init_time")
-                common = rows.index.intersection(base.index)
-                x = base.loc[common, metric] * scale
-                y = rows.loc[common, metric] * scale
-                better = float(np.mean(improvement(metric, y, x) > 0)) if len(common) else np.nan
+                if against_climatology:
+                    x = rows[column] * scale
+                    y = rows[metric] * scale
+                else:
+                    common = rows.index.intersection(base.index)
+                    x = base.loc[common, metric] * scale
+                    y = rows.loc[common, metric] * scale
+                better = float(np.mean(improvement(metric, y, x) > 0)) if len(x) else np.nan
                 ax.scatter(x, y, s=18, color=METHOD_COLORS[method], alpha=0.8, linewidths=0, label=f"{method}: better in {better:.0%}")
-                limit = max(limit, float(np.nanmax([x.max(), y.max()])))
+                if len(x):
+                    limit = max(limit, float(np.nanmax(np.concatenate([np.asarray(x, dtype=float), np.asarray(y, dtype=float)]))))
             ax.plot([0, limit * 1.05], [0, limit * 1.05], color=BASELINE, linewidth=1.0)
             ax.set_xlim(0, limit * 1.05)
             ax.set_ylim(0, limit * 1.05)
@@ -502,7 +645,7 @@ def plot_paired_scatter(scores: pd.DataFrame, metric: str, reference: str = OPEN
             ax.set_title(f"Issued {month}", fontsize=10)
             ax.set_xlabel(f"{reference} {unit}")
             ax.legend(loc="upper left", fontsize=8)
-        axes[0, 0].set_ylabel(f"Assimilating run {unit}")
+        axes[0, 0].set_ylabel(unit or label(metric))
         fig.suptitle(f"{label(metric)} per issue — points below the line beat {reference}", x=0.01, ha="left", fontsize=11.5)
     return fig
 
