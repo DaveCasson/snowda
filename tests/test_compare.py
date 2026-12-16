@@ -490,3 +490,57 @@ def test_publication_figures_render_and_save(results: Path, tmp_path: Path):
         assert b"/Type3" not in (tmp_path / f"{name}.pdf").read_bytes()
     # Seasonal skill on the synthetic winter baseflow runs off the axis and is noted.
     assert any("drawn at" in text.get_text() for text in figures["fig2"].texts)
+
+
+def test_forecast_tables_use_only_the_issue_dates_every_run_shares():
+    """An assimilating run that skips issues must not be compared on other years."""
+    from types import SimpleNamespace
+
+    all_dates = pd.to_datetime(["2001-03-01", "2002-03-01", "2003-03-01", "2004-03-01"])
+    sis_dates = all_dates[:2]
+
+    def scores(dates, crps):
+        return pd.DataFrame({
+            "init_time": dates, "init_month": "03-01", "crps_mean": crps,
+            "crps_ref_mean": 10.0, "volume_p_below_normal": [0.2, 0.8, 0.1, 0.9][: len(dates)],
+            "volume_obs_below_normal": [0.0, 1.0, 0.0, 1.0][: len(dates)],
+        })
+
+    def series(dates, crps):
+        values = np.full((len(dates), 3), crps, dtype=float)
+        return xr.Dataset(
+            {"crps": (("init_time", "lead"), values), "crps_ref": (("init_time", "lead"), np.full_like(values, 10.0)),
+             "init_month": ("init_time", ["03-01"] * len(dates))},
+            coords={"init_time": dates, "lead": np.arange(3)},
+        )
+
+    # Open loop is good in the two years SIS lacks, so unpaired tables flatter it.
+    open_loop = SimpleNamespace(
+        forecast_scores=scores(all_dates, [9.0, 9.0, 2.0, 2.0]),
+        forecast_climatology_scores=scores(all_dates, [10.0] * 4),
+        forecast_series=series(all_dates, 9.0),
+    )
+    sis = SimpleNamespace(
+        forecast_scores=scores(sis_dates, [8.0, 8.0]),
+        forecast_climatology_scores=scores(sis_dates, [10.0] * 2),
+        forecast_series=series(sis_dates, 8.0),
+    )
+    runs = {C.OPEN_LOOP: open_loop, C.SIS: sis}
+    assert list(C.shared_issue_times(runs)) == list(sis_dates)
+
+    with pytest.warns(UserWarning, match="Open loop 2 of 4"):
+        paired = C.forecast_scores(runs)
+    assert set(paired.groupby("method")["init_time"].apply(frozenset)) == {frozenset(sis_dates)}
+    skill = C.skill_vs_climatology(paired, ["crps_mean"], key="init_time", group="init_month", n_boot=50)
+    by_method = skill.set_index("method")["skill"]
+    assert by_method[C.OPEN_LOOP] == pytest.approx(0.1)
+    assert by_method[C.SIS] == pytest.approx(0.2)
+    assert (skill["n"] == 2).all()
+
+    unpaired = C.forecast_scores(runs, shared_only=False)
+    assert (unpaired["method"] == C.OPEN_LOOP).sum() == 4
+
+    lead = C.lead_skill_vs_climatology(runs, lead_block=3, n_boot=20)
+    assert (lead["n_issues"] == 2).all()
+    lead_all = C.lead_skill_vs_climatology(runs, lead_block=3, n_boot=20, shared_only=False)
+    assert lead_all.set_index("method")["n_issues"][C.OPEN_LOOP] == 4

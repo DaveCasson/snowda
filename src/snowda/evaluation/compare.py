@@ -929,21 +929,73 @@ def bias_corrected_forecast_runs(runs: dict[str, RunResult]) -> dict[str, RunRes
     return {method: by_method[method] for method in METHODS if method in by_method}
 
 
-def forecast_scores(runs: dict[str, RunResult]) -> pd.DataFrame:
+def shared_issue_times(runs: dict[str, RunResult]) -> pd.DatetimeIndex:
+    """Issue dates scored by every forecast run in ``runs``.
+
+    An assimilating run issues no forecast on a date without a usable
+    observation (for example 1 March after the snow-course survey stopped), so
+    its issue dates can be a subset of the open loop's.
+    """
+    shared: Optional[pd.DatetimeIndex] = None
+    for run in runs.values():
+        scores = run.forecast_scores
+        if scores is None:
+            continue
+        times = pd.DatetimeIndex(pd.to_datetime(scores["init_time"])).unique()
+        shared = times if shared is None else shared.intersection(times)
+    return pd.DatetimeIndex([]) if shared is None else shared.sort_values()
+
+
+def _warn_dropped_issues(runs: dict[str, RunResult], shared: pd.DatetimeIndex) -> None:
+    dropped = []
+    for method, run in runs.items():
+        scores = run.forecast_scores
+        if scores is None:
+            continue
+        times = pd.DatetimeIndex(pd.to_datetime(scores["init_time"])).unique()
+        extra = times.difference(shared)
+        if len(extra):
+            dropped.append(f"{method} {len(extra)} of {len(times)}")
+    if dropped:
+        warnings.warn(
+            "Forecast runs do not share every issue date; scoring only the "
+            f"{len(shared)} dates all runs have (dropped: {', '.join(dropped)}). "
+            "Pass shared_only=False to keep each run's own dates.",
+            stacklevel=3,
+        )
+
+
+def forecast_scores(
+    runs: dict[str, RunResult], *, shared_only: bool = True
+) -> pd.DataFrame:
     """Per-issue scores of every forecast run, long format with a ``method`` column.
 
     Climatology rows come from the first run with ``climatology_by_issue.csv``,
     extended with the issue dates of the other runs that it lacks.
+
+    With ``shared_only`` (the default), every method, Climatology included,
+    keeps only the issue dates that all runs share (``shared_issue_times``), so
+    skill, intervals and ROC areas compare the same years. A warning lists what
+    was dropped. ``shared_only=False`` keeps each run's own issue dates.
     """
+    shared = shared_issue_times(runs) if shared_only and len(runs) > 1 else None
+    if shared is not None:
+        _warn_dropped_issues(runs, shared)
+
+    def keep(table: pd.DataFrame) -> pd.DataFrame:
+        if shared is None:
+            return table
+        return table[pd.to_datetime(table["init_time"]).isin(shared)]
+
     frames = []
     climatology = []
     for method, run in runs.items():
-        table = run.forecast_scores.copy()
+        table = keep(run.forecast_scores.copy())
         table.insert(0, "method", method)
         frames.append(table)
         climo = getattr(run, "forecast_climatology_scores", None)
         if climo is not None:
-            climatology.append(climo)
+            climatology.append(keep(climo))
     if climatology:
         climo = pd.concat(climatology, ignore_index=True).drop_duplicates("init_time")
         climo.insert(0, "method", CLIMATOLOGY)
@@ -1073,11 +1125,22 @@ def lead_days_until(init_month: str, when: tuple[int, int] = (5, 1), year: int =
     return int((target - issue) / pd.Timedelta(days=1))
 
 
+def _series_on(
+    series: Optional[xr.Dataset], shared: Optional[pd.DatetimeIndex]
+) -> Optional[xr.Dataset]:
+    """``forecast/series.nc`` restricted to ``shared`` issue dates (all when None)."""
+    if series is None or shared is None or "init_time" not in series.dims:
+        return series
+    times = pd.DatetimeIndex(series["init_time"].values)
+    return series.isel(init_time=np.flatnonzero(times.isin(shared)))
+
+
 def lead_skill_against_climatology(
     runs: dict[str, RunResult],
     *,
     lead_block: int = 7,
     start: tuple[int, int] | None = (5, 1),
+    shared_only: bool = True,
 ) -> pd.DataFrame:
     """CRPS skill of each run against observed streamflow climatology, by lead.
 
@@ -1087,11 +1150,13 @@ def lead_skill_against_climatology(
 
     ``start`` drops leads before that month and day and aligns the blocks to
     it, so the first block begins on 1 May. ``None`` keeps every lead, counted
-    from the issue date.
+    from the issue date. ``shared_only`` keeps the issue dates every run shares
+    (``shared_issue_times``).
     """
+    shared = shared_issue_times(runs) if shared_only and len(runs) > 1 else None
     rows = []
     for method, run in runs.items():
-        series = run.forecast_series
+        series = _series_on(run.forecast_series, shared)
         if series is None or "crps" not in series or "crps_ref" not in series:
             continue
         run_all = series["crps"]
@@ -1139,8 +1204,11 @@ def bias_correction_effect(
     corrected_runs = bias_corrected_forecast_runs(runs)
     if not corrected_runs:
         return pd.DataFrame()
-    raw = forecast_scores({method: view.source for method, view in corrected_runs.items()})
-    corrected = forecast_scores(corrected_runs)
+    # Raw and corrected are paired per method below, so each keeps its own dates.
+    raw = forecast_scores(
+        {method: view.source for method, view in corrected_runs.items()}, shared_only=False
+    )
+    corrected = forecast_scores(corrected_runs, shared_only=False)
     rows = []
     for method in corrected_runs:
         raw_method = raw[raw["method"] == method].set_index("init_time").sort_index()
@@ -1434,6 +1502,7 @@ def lead_skill_vs_climatology(
     n_boot: int = 1000,
     ci_level: float = 0.9,
     seed: int = 0,
+    shared_only: bool = True,
 ) -> pd.DataFrame:
     """Forecast skill against climatology by issue month and lead block, with an interval.
 
@@ -1442,10 +1511,12 @@ def lead_skill_vs_climatology(
     (``crps`` and ``crps_ref``; ``score`` ``rps`` for ``rps`` / ``rps_ref``).
     The interval resamples issue dates. Columns: ``method``, ``init_month``,
     ``lead_start``, ``skill``, ``ci_lower``, ``ci_upper``, ``n_issues``.
+    ``shared_only`` keeps the issue dates every run shares (``shared_issue_times``).
     """
+    shared = shared_issue_times(runs) if shared_only and len(runs) > 1 else None
     rows = []
     for method, run in runs.items():
-        series = run.forecast_series
+        series = _series_on(run.forecast_series, shared)
         if series is None or score not in series or f"{score}_ref" not in series:
             continue
         months = np.asarray(series["init_month"].values).astype(str)

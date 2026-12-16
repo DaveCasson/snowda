@@ -183,6 +183,9 @@ esp:
     log_output: false
 assimilation:
   dates: *issue_dates
+  # Update on 1 Mar and 1 Apr only. ESP still issues on 1 May, from the April
+  # weights carried forward: the 1 May update lost skill against open loop.
+  months: [3, 4]
   obs_window_days: 7
   swe_nc: /Users/dcasson/GitHub/snowda/data/obs_qm/chena_lumped_swe_model_equivalent.nc
   swe_var: swe_model_equivalent
@@ -195,9 +198,12 @@ assimilation:
     - hru_id: 1
       station_id: "46P01:AK:SNOW"   # Munson Ridge snow course
   # Chena lumped: error of the station mean (scripts/swe_error_budget.py --at-dates;
-  # docs/PARTICLE_FILTER.md section 4). Bounds 11 to 27.5 kg m-2.
+  # docs/PARTICLE_FILTER.md section 4) gives bounds of 11 to 27.5 kg m-2. The floor
+  # is set above them: the two courses' mapped values differ by sd 23-41 kg m-2,
+  # and both share the error of standing in for the whole basin. 40 scored best
+  # in offline replay (20 weighted too sharply; see the da_diagnostic report).
   swe_relative_uncertainty: 0.10
-  swe_sigma_floor: 20
+  swe_sigma_floor: 40
 
 # ---- Evaluation: keep this block identical in every file of this folder ----
 evaluation:

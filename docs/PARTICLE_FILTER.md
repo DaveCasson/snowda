@@ -146,6 +146,18 @@ different seasons, the prior becomes equal weights.
 - After a resample, the weights are already equal, so the reset changes nothing.
 - The SWE, fSCA and Snow5 paths all use it.
 
+### ESP issue dates without an update
+
+In SWE mode (`run_summa_da`, balanced ESP), the ensemble is also stopped on every `esp.dates`
+entry. If a date has no update, because it is not in `assimilation.dates` or because no
+station sample falls in its window, the post-DA catalog is still written. It holds the weights
+in force on that date: carried from the season's last update, or equal weights after a season
+reset or before any update. Particle states are not changed (`resampled: false`), and
+`updates.csv` gets no row. A forecast can therefore be issued on a date that is not
+assimilated. For example, drop 1 May from `assimilation.dates`, keep it in `esp.dates`, and the
+1 May forecast uses the April weights. Before this change, such a date was skipped and no
+forecast was issued.
+
 Weights are computed in log space and shifted by their maximum before exponentiating, so very
 small weights do not underflow to zero.
 

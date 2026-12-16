@@ -236,3 +236,111 @@ def test_catalog_requires_restart_when_only_esp_mizuroute_is_set(tmp_path: Path)
             {},
             run_dir=tmp_path / "run",
         )
+
+
+def test_issue_dates_without_update_get_carried_weight_catalogs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An ESP date with no SWE update still gets a post-DA catalog.
+
+    1 March is assimilated. 1 April is an issue date only, and 1 May is an
+    assimilation date with no usable observation: both carry the March
+    weights. 1 November is in the next season, so its weights are equal.
+    """
+    swe = tmp_path / "swe.nc"
+    _swe_on_issue(swe)
+    from snowda.config.pysummada import load_pysummada_config
+
+    config_file = _build_config(
+        tmp_path,
+        extra={
+            "num_ens": 2,
+            "start_time": "2014-02-01 00:00",
+            "end_time": "2014-12-01 00:00",
+            "assimilation_mode": "swe",
+            "season_start_month": 10,
+            "assimilation": {
+                "dates": ["2014-03-01 00:00", "2014-05-01 00:00"],
+                "obs_window_days": 1,
+                "swe_nc": str(swe),
+                "swe_relative_uncertainty": 0.10,
+                "swe_sigma_floor": 5,
+                "hru_stations": [{"hru_id": 1, "station_id": "A"}],
+            },
+            "esp": {
+                "initialization": "balanced_independent",
+                "start_year": 2014,
+                "end_year": 2014,
+                "forecast_end": "08-01",
+                "n_members": 2,
+                "seed": 1,
+                "dates": [
+                    "2014-03-01 00:00",
+                    "2014-04-01 00:00",
+                    "2014-05-01 00:00",
+                    "2014-11-01 00:00",
+                ],
+            },
+        },
+    )
+    cfg = load_pysummada_config(config_file)
+    managers = []
+    for label in cfg.ens_label_array:
+        manager = tmp_path / f"fileManagerEns{label}.txt"
+        manager.write_text(
+            "simStartTime\t'2014-02-01 00:00'\nsimEndTime\t'2014-12-01 00:00'\n",
+            encoding="utf-8",
+        )
+        managers.append(str(manager))
+    assimilation = DataAssimilationCore(cfg)
+    assimilation.create_ens_config(managers)
+    run_dir = tmp_path / "run"
+    segment_ends: list[datetime] = []
+
+    def fake_run_ensemble(_exe, _ens_config, **kwargs):
+        when = datetime.strptime(kwargs["run_suffix"], "%Y_%m_%d")
+        segment_ends.append(when)
+        state_dir = run_dir / "states"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        for label in cfg.ens_label_array:
+            (state_dir / restart_filename(label, when)).write_bytes(label.encode())
+        return {}
+
+    member_swe = {"001": 12.0, "002": 20.0}
+    monkeypatch.setattr("snowda.workflows.run_summa_da.run_ensemble", fake_run_ensemble)
+    monkeypatch.setattr(
+        "snowda.workflows.run_summa_da.read_member_hru_swe",
+        lambda _dir, label, **_kwargs: {1: member_swe[label]},
+    )
+    issued: list[datetime] = []
+    triggers = [datetime(2014, m, 1) for m in (3, 4, 5, 11)]
+
+    _run_swe_assimilation(
+        cfg,
+        assimilation,
+        managers,
+        ParticleFilterCore(),
+        run_dir,
+        tmp_path / "summa",
+        logging.getLogger("test_run_summa_da"),
+        on_particle_catalog=lambda _dir, when: issued.append(when),
+        issue_dates=triggers,
+    )
+
+    assert segment_ends == [*triggers, datetime(2014, 12, 1)]
+    assert issued == triggers
+
+    def catalog_weights(when: datetime) -> list[float]:
+        path = run_dir / "assimilation" / f"post_da_{when.strftime('%Y%m%d%H')}.json"
+        particles = json.loads(path.read_text(encoding="utf-8"))["particles"]
+        assert [p["label"] for p in particles] == ["001", "002"]
+        assert not any(p["resampled"] for p in particles)
+        return [p["weight"] for p in particles]
+
+    march = catalog_weights(datetime(2014, 3, 1))
+    assert march[0] > march[1]
+    np.testing.assert_allclose(catalog_weights(datetime(2014, 4, 1)), march)
+    np.testing.assert_allclose(catalog_weights(datetime(2014, 5, 1)), march)
+    np.testing.assert_allclose(catalog_weights(datetime(2014, 11, 1)), [0.5, 0.5])
+    updates = pd.read_csv(run_dir / "assimilation" / "updates.csv")
+    assert list(updates["date"]) == ["2014-03-01T00:00:00"]

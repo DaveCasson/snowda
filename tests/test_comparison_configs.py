@@ -152,7 +152,9 @@ def _shared_settings(cfg: dict) -> dict:
     if "assimilation" in shared:
         # The station mapping and the observation error belong to a basin's
         # stations: the error is estimated from them (scripts/swe_error_budget.py).
-        for key in ("hru_stations", "swe_relative_uncertainty", "swe_sigma_floor"):
+        # The months with an update depend on when a basin's stations carry
+        # snow information (Chena lumped skips 1 May; ESP dates still match).
+        for key in ("hru_stations", "swe_relative_uncertainty", "swe_sigma_floor", "months"):
             shared["assimilation"].pop(key, None)
     return shared
 

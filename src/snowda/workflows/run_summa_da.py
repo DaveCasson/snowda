@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import glob
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -121,7 +121,18 @@ def _run_swe_assimilation(
     summa_output_dir: Path,
     run_log: Any,
     on_particle_catalog: Callable[[Path, datetime], None] | None = None,
+    issue_dates: Sequence[datetime] = (),
 ) -> list[dict[str, Any]]:
+    """Run the ensemble between dates and update the weights with SWE.
+
+    Segments end on every assimilation date and on every ``issue_dates``
+    entry (ESP issue dates). On an issue date without an update, because it
+    is not an assimilation date or has no usable observation, the post-DA
+    catalog is written with the weights in force: those carried from the
+    last update of the season, or equal weights after a season reset. A
+    forecast can then be issued from weights carried forward, for example
+    from April onto 1 May, without assimilating on that date.
+    """
     schedule = cfg.assimilation
     if schedule is None:
         raise ValueError("SWE assimilation requires an `assimilation` section.")
@@ -132,7 +143,16 @@ def _run_swe_assimilation(
         schedule.frequency_days,
         schedule.months,
     )
-    segments = assimilation_segments(cfg.start_time, cfg.end_time, dates)
+    assimilation_set = set(dates)
+    issue_set = {
+        date for date in issue_dates if cfg.start_time < date <= cfg.end_time
+    }
+    segments = [
+        (left, right, right in assimilation_set)
+        for left, right, _ in assimilation_segments(
+            cfg.start_time, cfg.end_time, sorted(assimilation_set | issue_set)
+        )
+    ]
     times, station_ids, values, flags, _units = read_model_equivalent_swe(
         schedule.swe_nc, variable=schedule.swe_var
     )
@@ -197,15 +217,31 @@ def _run_swe_assimilation(
                 segment_start,
                 segment_end,
                 routing_restarts,
-                require_restart=index < len(segments) - 1 or do_assimilate,
+                require_restart=(
+                    index < len(segments) - 1
+                    or do_assimilate
+                    or segment_end in issue_set
+                ),
                 num_workers=cfg.num_workers,
             )
         previous_resampled = False
-        if not do_assimilate:
-            continue
-        observation = observations.get(segment_end)
-        if observation is None:
+        observation = observations.get(segment_end) if do_assimilate else None
+        if do_assimilate and observation is None:
             run_log.info("No usable model-equivalent SWE for %s", segment_end)
+        if observation is None:
+            if segment_end in issue_set:
+                _write_carried_catalog(
+                    cfg,
+                    particle_filter,
+                    prior_weights,
+                    segment_end,
+                    ens_file_managers,
+                    run_dir,
+                    routing_restarts,
+                    run_log,
+                )
+                if on_particle_catalog is not None:
+                    on_particle_catalog(run_dir, segment_end)
             continue
         record_path = _write_swe_record(run_dir, observation)
         season_prior = particle_filter.season_prior(
@@ -245,6 +281,47 @@ def _run_swe_assimilation(
         )
     _write_update_table(run_dir, updates, run_log)
     return updates
+
+
+def _write_carried_catalog(
+    cfg: PysummadaConfig,
+    particle_filter: ParticleFilterCore,
+    prior_weights: pd.DataFrame | None,
+    when: datetime,
+    ens_file_managers: list[str],
+    run_dir: Path,
+    routing_restarts: dict[str, Path | None],
+    run_log: Any,
+) -> None:
+    """Post-DA catalog for an issue date without a SWE update.
+
+    Particles keep their own states, so ``resampled`` is False. The weights are
+    the prior the next update would use: carried within the season, or equal
+    weights at the start of a new season or before any update.
+    """
+    labels = list(cfg.ens_label_array)
+    weights = particle_filter.season_prior(prior_weights, when, cfg.season_start_month)
+    if weights is None:
+        weights = pd.DataFrame(
+            [[1.0 / len(labels)] * len(labels)], index=[when], columns=labels
+        )
+    run_log.info(
+        "No SWE update on %s; ESP catalog carries weights (N_eff %.1f of %d)",
+        when.strftime("%Y-%m-%d"),
+        particle_filter.effective_sample_size(weights),
+        len(labels),
+    )
+    _write_bound_particle_catalog(
+        cfg,
+        run_dir,
+        when,
+        labels,
+        labels,
+        dict(zip(cfg.ens_label_array, ens_file_managers)),
+        weights,
+        routing_restarts,
+        resampled=False,
+    )
 
 
 def _write_update_table(
@@ -655,8 +732,13 @@ def run_summa_assimilation(
     logger_name: str,
     start_message: str,
     on_particle_catalog: Callable[[Path, datetime], None] | None = None,
+    issue_dates: Sequence[datetime] = (),
 ) -> AssimilationRun:
-    """Carry the ensemble through the run, updating weights at assimilation dates."""
+    """Carry the ensemble through the run, updating weights at assimilation dates.
+
+    ``issue_dates`` (SWE mode) also end a segment and get a post-DA catalog,
+    with the weights in force when no update falls on that date.
+    """
     run_dir, log = setup_run_directory(
         cfg,
         config_path,
@@ -691,6 +773,7 @@ def run_summa_assimilation(
             summa_output_dir,
             log,
             on_particle_catalog,
+            issue_dates,
         )
     else:
         _run_fsca_assimilation(
@@ -771,6 +854,7 @@ def run_summa_da(config: str | Path | Mapping[str, Any]) -> Path:
         logger_name=__name__,
         start_message="snowda SUMMA DA run starting",
         on_particle_catalog=on_catalog,
+        issue_dates=triggers,
     )
     if cfg.esp.initialization == INITIALIZATION_BALANCED:
         for trigger in triggers:
